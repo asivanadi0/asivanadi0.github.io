@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Inkling 2 Mini on One RTX PRO 6000: Speculative Decoding Lowered the Ceiling and Still Won — Anpoo Sivanadi</title>
+  <meta name="description" content="On November 25 Hugging Face published Hill-climbing Inkling 2 Mini inference on one RTX PRO 6000, by Niels Rogge." />
+  <link rel="canonical" href="https://asivanadi0.github.io/inkling-2-mini-rtx-pro-6000-dspark-bandwidth-ceiling.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Inkling 2 Mini on One RTX PRO 6000: Speculative Decoding Lowered the Ceiling and Still Won — Anpoo Sivanadi" />
+  <meta property="og:description" content="On November 25 Hugging Face published Hill-climbing Inkling 2 Mini inference on one RTX PRO 6000, by Niels Rogge." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/inkling-2-mini-rtx-pro-6000-dspark-bandwidth-ceiling.html" />
+  <meta property="article:published_time" content="2026-11-28T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Inkling 2 Mini on One RTX PRO 6000: Speculative Decoding Lowered the Ceiling and Still Won</h1>
+        <p class="article-meta">
+          <time datetime="2026-11-28T18:00:00-08:00">28 November 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On November 25 Hugging Face published <a href="https://huggingface.co/blog/inkling-2-mini-inference-hillclimb" target="_blank" rel="noopener noreferrer">Hill-climbing Inkling 2 Mini inference on one RTX PRO 6000</a>, by Niels Rogge. The setup: one <a href="https://www.nvidia.com/en-us/data-center/rtx-pro-6000-blackwell-server-edition/" target="_blank" rel="noopener noreferrer">RTX PRO 6000 Blackwell Server Edition</a> with 96 GB, the GPU behind Hugging Face's $2.75 per hour endpoint flavor, and a coding agent running a fixed experimental protocol for an afternoon. Every candidate was bracketed between two control runs, and every run, including the failures, is logged in the <a href="https://github.com/NielsRogge/inkling-2-mini-hillclimb" target="_blank" rel="noopener noreferrer">repo</a>.</p>
+<p>The headline is single-user decode going from 136 to 190.6 tokens/s. The more useful part is the ceiling analysis in <a href="https://github.com/NielsRogge/inkling-2-mini-hillclimb/blob/main/THEORY.md" target="_blank" rel="noopener noreferrer">THEORY.md</a>, because it shows something that is easy to get wrong about speculative decoding on a Mixture-of-Experts model.</p>
+<p>I wrote about the model itself when it came out (<a href="https://asivanadi0.github.io/inkling-2-mini-looped-moe-per-pass-kv-cache.html" target="_blank" rel="noopener noreferrer">Inkling 2 Mini: Serving a Looped 26B MoE</a>). The short version: 26.4B parameters, 128 experts with top-8 routing, and the middle 12 of 24 layers run three times, so each token makes 48 layer visits. The published recipes target B200 and GB300 (sm100); the RTX PRO 6000 is sm120.</p>
+<h2>1. The results</h2>
+<p>From the post, all on one RTX PRO 6000, temperature 1.0, thinking on, 512 output tokens:</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Config</th>
+<th style="text-align: right;">1-user decode (tok/s)</th>
+<th style="text-align: right;">8-user aggregate (tok/s)</th>
+<th style="text-align: right;">TTFT</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SGLang, no speculation (baseline)</td>
+<td style="text-align: right;">134 to 139</td>
+<td style="text-align: right;">543 to 598</td>
+<td style="text-align: right;">41 to 114 ms</td>
+</tr>
+<tr>
+<td>vLLM nightly, no speculation</td>
+<td style="text-align: right;">157.0</td>
+<td style="text-align: right;">638</td>
+<td style="text-align: right;">33 ms</td>
+</tr>
+<tr>
+<td>SGLang + DSpark, 8 drafts</td>
+<td style="text-align: right;">166.6</td>
+<td style="text-align: right;">not comparable</td>
+<td style="text-align: right;">38 to 51 ms</td>
+</tr>
+<tr>
+<td>vLLM nightly + DSpark, 7 drafts</td>
+<td style="text-align: right;">190.6</td>
+<td style="text-align: right;">716</td>
+<td style="text-align: right;">40 ms</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>The post splits the gain into two steps: switching engines (136 to 157, about 15%) and enabling the bundled DSpark drafter with probabilistic draft sampling (157 to 190.6, about 21%). The four DSpark runs came in at 189.3, 190.4, 191.1 and 190.7. Prefill was a wash at about 20.7K tokens/s for 4K and 32K prompts.</p>
+<p>SGLang's DSpark row is missing an 8-user number because its RTX PRO 6000 recipe caps running requests at 4. Raised to 8, it reached 660 tokens/s.</p>
+<h2>2. The ceiling, and why speculation lowers it</h2>
+<p>Before tuning, the agent measured the card inside a job: 1,469 GB/s copy bandwidth, 416 TFLOPS BF16, 792 TFLOPS FP8. NVIDIA's spec sheet lists 1,597 GB/s, so by my arithmetic the measured copy rate is 92% of the listed figure.</p>
+<p>From the safetensors header, per token, plain decode re-reads about 2.7 GB of attention and dense weights (48 visits over 24 stored layers), about 2 GB of routed experts (8 of 128 per visit) and about 0.9 GB for the LM head. At 1,469 GB/s that is a single-user ceiling of about 256 tokens/s. vLLM without speculation reached 157, which is 61% of it. The post attributes the gap to kernel launch latency across 48 visits. SGLang's baseline was at about 53% by my arithmetic.</p>
+<p>Now the part I found most useful. When the target model verifies 8 positions in one step, each position routes to its own 8 experts, and the step has to read the union. The repo estimates that union as 1 minus (1 minus 8/128) to the 8th power, about 40% of each layer's experts, against about 6% for plain decode. DSpark's measured acceptance at temperature 1.0 is about 2.3 tokens per step, with per-position acceptance falling from 0.6 on the first draft to 0.33 and then 0.19.</p>
+<p>The post's corrected ceiling at that acceptance is about 201 tokens/s, and 190.6 is about 95% of it.</p>
+<p>My arithmetic, using the repo's byte counts plus the 0.64 GB drafter: a verify step reads about 17 GB. At 1,469 GB/s that is about 87 steps per second, and at 2.33 tokens per step about 202 tokens/s, which matches. Per accepted token, that is about 7.3 GB read against 5.6 GB for plain decode. So on this model, at this temperature, speculation lowers the bandwidth ceiling to about 77% of the plain one.</p>
+<p>It still wins because plain decode never got near its ceiling. Speculation trades a regime that is 61% efficient and launch-bound for one that is about 95% efficient and bandwidth-bound. The post says moving past 190 would take a drafter with higher acceptance at temperature 1.0, or a verify path that touches fewer experts.</p>
+<p>My read: on a dense model, the usual intuition holds and verifying a few extra positions is nearly free in bandwidth. On a fine-grained MoE at batch one, every extra position pulls in more experts. If your plain decode is already close to bandwidth-bound, a drafter like this one could make it slower.</p>
+<h2>3. Eight users: closer to the wall than the repo says</h2>
+<p>The repo's status table puts the 8-user bandwidth ceiling at 5,418 tokens/s and calls it far from binding. I could not reproduce that. By my arithmetic it implies about 2.2 GB read per 8-token step, which is less than the 2.7 GB of attention and dense weights alone.</p>
+<p>Applying the repo's own union formula, my arithmetic, assuming independent routing and ignoring KV reads for these short prompts:</p>
+<ul>
+<li><strong>No speculation, 8 users:</strong> 8 tokens per step read about 40% of the experts, so about 16.3 GB per step and a ceiling near 720 tokens/s. vLLM measured 638, about 89%.</li>
+<li><strong>DSpark, 8 users:</strong> 64 positions per step read about 98% of the experts, so about 35 GB per step. At 2.33 accepted tokens per stream the ceiling is near 780 tokens/s. vLLM measured 716, about 92%.</li>
+</ul>
+<p>That would explain why DSpark added only 12% at 8 users against 21% at one user: the ceiling only moves about 8%. Real routing is correlated, so the true union is smaller and my ceilings are a floor, not a forecast. Either way, I would not plan on concurrency headroom from that table.</p>
+<h2>4. What did not work, and the gotchas</h2>
+<p>The negative results are half the value of the write-up:</p>
+<ul>
+<li><strong>Draft length is fixed.</strong> Both engines refuse anything but the checkpoint's block size: 7 speculative tokens in vLLM, 8 draft tokens in SGLang.</li>
+<li><strong>Greedy drafting hurt.</strong> Switching to greedy draft sampling cost 11% in vLLM (168.6 against about 190.4) and 9% in SGLang at temperature 1.0.</li>
+<li><strong>No-op flags.</strong> Block verification in vLLM and two SGLang <code>SGLANG_OPT_*</code> flags fell within noise. A third SGLang flag showed +4% once and did not reproduce.</li>
+<li><strong>Unsupported.</strong> Adaptive verification failed an assertion with this drafter, and an FP8 draft LM head is only supported for DeepSeek drafters.</li>
+</ul>
+<p>The memory gotchas are the ones I would expect to hit in production. At the default 1M-token context, vLLM wanted 52.64 GiB of KV cache with 48.1 GiB free next to the drafter, so <code>--max-model-len 262144</code> was needed. Then vLLM v0.34.0's default <code>--gpu-memory-utilization</code> change from 0.92 to 1.0 let the KV cache take everything, and the drafter's 5 GiB allocation failed until it was set to 0.85. Both errors showed up 200 lines above a generic "Engine core initialization failed" message.</p>
+<p>A side note on that first number. The repo estimates 32 KB of KV per token across 8 full-attention layer visits, which by my arithmetic is 32 GiB at 1M tokens, well under what vLLM asked for. The post does not explain the gap. The per-pass state caches I described in the earlier post are one candidate, but I have not checked.</p>
+<p>On measurement: vLLM's first 4K prefill reported 202 tokens/s instead of about 20K because Triton was compiling during the timed request, and run-to-run spread with speculation was 0.4% for vLLM against plus or minus 4.5% for SGLang, enough to make a null flag look like a win.</p>
+<h2>5. Verification and cost</h2>
+<p>Before deploying, the config was pinned to a vLLM nightly image digest and gated: needle retrieval 3 of 3 at 126,537 and 249,970 prompt tokens (TTFT 12.5 s and 28.7 s), a soak of 4 concurrent 58K-token requests, and 6 of 6 greedy outputs byte-identical with and without speculation. The live endpoint measured 194.9 tokens/s single-user.</p>
+<p>My arithmetic on cost, at the post's $2.75 per hour and full load: 716 tokens/s across 8 users is about 2.58M tokens per hour, or about $1.07 per million output tokens. One user at 190.6 tokens/s is about $4.01 per million. Real traffic rarely keeps 8 streams busy.</p>
+<h2>6. What this does not show</h2>
+<ul>
+<li>One GPU type, one model, temperature 1.0 with thinking on. Lower temperatures would raise acceptance, as the post notes.</li>
+<li>No B200 or GB300 comparison on the same harness.</li>
+<li>The 8-user test is the highest concurrency measured. Nothing at 32 or 64 users.</li>
+<li>Short prompts. Long-context decode speed is not reported.</li>
+<li>My bandwidth estimates assume independent routing.</li>
+<li>I have not run any of this.</li>
+</ul>
+<h2>My take</h2>
+<p>The 40% gain is real, but what I would take from this post is the method: measure the card, compute the ceiling from tensor sizes, then check which regime each config is in. Plain decode at 61% of the ceiling is a launch problem. Speculative decode at 95% is a bandwidth problem. On a fine-grained MoE those can flip, and the drafter that helps a single user on a launch-bound engine may do little at 8 users.</p>
+<h2>Sources</h2>
+<ul>
+<li>Hugging Face, "Hill-climbing Inkling 2 Mini inference on one RTX PRO 6000" (Nov 25, 2026): https://huggingface.co/blog/inkling-2-mini-inference-hillclimb</li>
+<li>Run repo (PLAN.md, THEORY.md, ledgers): https://github.com/NielsRogge/inkling-2-mini-hillclimb</li>
+<li>THEORY.md (ceilings): https://github.com/NielsRogge/inkling-2-mini-hillclimb/blob/main/THEORY.md</li>
+<li>PLAN.md (experiment log): https://github.com/NielsRogge/inkling-2-mini-hillclimb/blob/main/PLAN.md</li>
+<li>Inference-optimisation skill: https://github.com/sybil-solutions/inference-optimisation-skill</li>
+<li>Inkling 2 Mini model card: https://huggingface.co/thinkingmachines/Inkling-2-Mini</li>
+<li>NVIDIA RTX PRO 6000 Blackwell Server Edition specs: https://www.nvidia.com/en-us/data-center/rtx-pro-6000-blackwell-server-edition/</li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
