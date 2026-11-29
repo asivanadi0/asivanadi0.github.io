@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>An NVMe KV Pool Matched DRAM on MI355X, and the Cost Moved to Drive Writes — Anpoo Sivanadi</title>
+  <meta name="description" content="On November 23 the vLLM blog published Skip the DRAM Tier: MoRI UMBP Runs the Agentic KV Cache on NVMe, from AMD and Embedded LLM." />
+  <link rel="canonical" href="https://asivanadi0.github.io/mori-umbp-nvme-kv-pool-matches-dram.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="An NVMe KV Pool Matched DRAM on MI355X, and the Cost Moved to Drive Writes — Anpoo Sivanadi" />
+  <meta property="og:description" content="On November 23 the vLLM blog published Skip the DRAM Tier: MoRI UMBP Runs the Agentic KV Cache on NVMe, from AMD and Embedded LLM." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/mori-umbp-nvme-kv-pool-matches-dram.html" />
+  <meta property="article:published_time" content="2026-11-29T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>An NVMe KV Pool Matched DRAM on MI355X, and the Cost Moved to Drive Writes</h1>
+        <p class="article-meta">
+          <time datetime="2026-11-29T06:00:00-08:00">29 November 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On November 23 the vLLM blog published <a href="https://vllm.ai/blog/2026-11-23-skip-the-dram-tier" target="_blank" rel="noopener noreferrer">Skip the DRAM Tier: MoRI UMBP Runs the Agentic KV Cache on NVMe</a>, from AMD and Embedded LLM. It comes with an appendix of every comparison, and it answers a question I left open earlier this month.</p>
+<p>In <a href="https://asivanadi0.github.io/ssd-kv-cache-offload-endurance.html" target="_blank" rel="noopener noreferrer">KV Cache Offload Can Wear Out an SSD in Days</a> I went through the Gandalf paper from the LMCache group, which argued that write-back KV caches burn through flash at agentic reuse rates. This post is the other half: measured throughput on real drives, and a cost model that prices NVMe by what it writes, not what it holds. I am a few days late to it.</p>
+<h2>1. The setup</h2>
+<ul>
+<li><strong>Hardware.</strong> 16 AMD Instinct MI355X GPUs as one prefill node and one decode node (TP8 each), KV sent over RDMA with vLLM's MoRI connector. Each node has two Micron 7450 PRO drives of 3.84 TB, rated for about one drive write per day, with no RAID.</li>
+<li><strong>Pool.</strong> UMBP, the KV pool in AMD's open-source <a href="https://github.com/ROCm/mori" target="_blank" rel="noopener noreferrer">MoRI</a> library, running as a server beside the prefill engine. The vLLM side, UMBPStoreConnector, landed in a ten-part series starting with <a href="https://github.com/vllm-project/vllm/pull/61789" target="_blank" rel="noopener noreferrer">vLLM #61789</a>.</li>
+<li><strong>Model.</strong> Mostly Kimi-K3, a hybrid: 69 of 93 layers use linear attention (KDA), 24 use MLA. FP8 KV comes to about 14 KB per token, and the pool also stores KDA state checkpoints.</li>
+<li><strong>Traffic.</strong> The SemiAnalysis <a href="https://inferencex.semianalysis.com/agentx" target="_blank" rel="noopener noreferrer">AgentX</a> Claude Code traces (393 sessions, median turn 142K input tokens, over 96% of tokens a prefix the server has seen) and WEKA's <a href="https://github.com/weka/kvlab" target="_blank" rel="noopener noreferrer">kvlab</a> 40-day corpus (median replayed prompt 165K tokens).</li>
+</ul>
+<p>Both pools were 1.8 TB. The NVMe pool puts new KV in a 64 GB DRAM write buffer, flushes it to the drives, and reads hits through a 16 GiB staging buffer with direct I/O, so the page cache never quietly serves a read from DRAM.</p>
+<h2>2. The results</h2>
+<p>From the post's Figure 1 and appendix, Kimi-K3 on AgentX, throughput per GPU:</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Sessions</th>
+<th style="text-align: right;">DRAM pool (tok/s)</th>
+<th style="text-align: right;">NVMe pool (tok/s)</th>
+<th style="text-align: right;">Hit rate, DRAM / NVMe</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">48</td>
+<td style="text-align: right;">12,240</td>
+<td style="text-align: right;">12,275</td>
+<td style="text-align: right;">96.62% / 96.67%</td>
+</tr>
+<tr>
+<td style="text-align: right;">70</td>
+<td style="text-align: right;">13,380</td>
+<td style="text-align: right;">13,492</td>
+<td style="text-align: right;">95.57% / 95.65%</td>
+</tr>
+<tr>
+<td style="text-align: right;">96</td>
+<td style="text-align: right;">13,313</td>
+<td style="text-align: right;">13,284</td>
+<td style="text-align: right;">94.50% / 94.48%</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>A repeat on another pair of machines put NVMe ahead by 0.4%, 0.5% and 0.9%. On the longer kvlab prompts at 70 sessions, NVMe without a write buffer was 0.6% behind DRAM (8,110 against 8,162). DeepSeek-V4-Pro came within 1.2% in all three of its comparisons.</p>
+<p>The explanation is the fit. Across 42 Kimi-K3 runs at 70 sessions, the KV cache hit rate alone explained 96% of the variance in throughput, and each extra 1% of prompt tokens served from cache was worth about 1,280 tok/s per GPU. By my arithmetic that is about 9.6% of the 70-session DRAM number. Same-size pools with the same eviction rules keep the same KV, hence the same hit rate and throughput. The medium hardly enters.</p>
+<p>Why the slower reads do not show up: vLLM's connector API loads KV asynchronously, and on a busy engine the request is waiting for a prefill slot anyway. On DeepSeek-V4-Pro at 64 sessions a load took 0.80 s from DRAM and 0.85 s from NVMe and finished about 2 s before prefill started. MoRI's own single-request test with a 128K prefix (Kimi-K2.6 under SGLang) shows the scale: first token 0.45 s after a DRAM hit, 0.84 s after an NVMe hit, about 7.7 s after a recompute.</p>
+<p>My read: for an agentic KV tier, watch hit rate at your real session gaps, not tier latency. A miss costs about 7 s of prefill; an NVMe hit costs about 0.4 s more than a DRAM hit, and under load that 0.4 s is hidden in the queue.</p>
+<h2>3. Checking the cost model</h2>
+<p>The post prices DRAM at $42.15 per GB and enterprise SSD at $666.04 per TB (DatacenterDisk median listings, November 13). The argument is that DRAM costs per TB held and NVMe costs per TB written. I reran the numbers.</p>
+<ul>
+<li><strong>DRAM pool.</strong> 1.8 TB at $42.15 per GB is $75,870 by my arithmetic. The post says about $76,000.</li>
+<li><strong>Drive wear.</strong> A 1 DWPD drive takes 1,825 full writes in five years, so each TB written uses about $0.36 of drive.</li>
+<li><strong>NVMe pool.</strong> At 96 sessions Kimi-K3 wrote 3.5 TB an hour, which the post rounds to 83 TB a day. My arithmetic: five years of that at $0.36 per TB is about $55,900, and the 64 GB write buffer plus 16 GiB of staging adds about $3,400 of DRAM. Total about $59,400, which matches the post's $59,000.</li>
+<li><strong>Retention.</strong> 1.8 TB divided by 3.5 TB an hour is about 31 minutes, matching the post. A day of retention at that write rate needs about 83 TB of drives, which is about 22 of these 3.84 TB drives by my arithmetic, roughly $56,000 at the listed price. That is why the post can say the day-long pool and the 31-minute pool cost the same.</li>
+<li><strong>Crossover.</strong> Below about 24 minutes of retention (1.4 TB at this write rate, about $59,000 of DRAM by my arithmetic), DRAM is cheaper.</li>
+</ul>
+<p>By the post's retention model, a day instead of 31 minutes removes about 1% of prompt tokens from the misses, roughly 10% of throughput by the fit above. The post notes this chains two fitted models.</p>
+<h2>4. The wear numbers are the real constraint</h2>
+<p>The test pool sat on two 3.84 TB drives, 7.68 TB rated for about 7.68 TB of writes a day. At 83 TB a day that is about 10.8 drive writes per day by my arithmetic (the post says about 11), and about 169 days, or five and a half months, of rated life. The authors plan a distributed pool to spread the writes.</p>
+<p>A few other numbers from the post point the same way:</p>
+<ul>
+<li><strong>The pool is mostly written, not read.</strong> Drive writes were 17, 3.8 and 1.5 times reads at 48, 70 and 96 sessions. Peak reads were about 0.64 GB/s.</li>
+<li><strong>Checkpoints dominate.</strong> More than half of Kimi-K3's NVMe writes were KDA checkpoints, even at vLLM's default spacing. Marking checkpoints as replaced once a later turn moved past them cut NVMe writes 53%, from 2.26 to 1.05 TB an hour, though that test had 1.8 TB of DRAM in front of the drives and throughput fell 1.0%.</li>
+<li><strong>Gandalf saw the same shape.</strong> On the same AgentX trace family, Gandalf estimated Kimi-K3 generating 240 TB of KV state a day, and found that on its traces linear-attention states were most of what write-back caches wrote, while few were ever hit on flash. AMD measured 83 TB a day written at 96 sessions. The setups differ (a simulator with 100 GB of DRAM against a fixed-concurrency replay on real hardware), so I would not compare the totals. The direction is the same: hybrid-model checkpoints wear the drives.</li>
+</ul>
+<p>My take on sizing, following the post's own recipe: measure TB written per hour at peak, multiply by the retention you need, and check that drive writes per day (24 divided by retention in hours, if the pool fills its drives) fits the drive rating. A small pool on 1 DWPD drives is the configuration that wears out.</p>
+<h2>5. The settings that mattered</h2>
+<ul>
+<li><strong>Segment file size.</strong> UMBP only appends on NVMe and frees space by deleting whole segment files. With the default 4 GiB files, each freed file threw away live KV with the stale. Moving to 256 MiB raised throughput 15.6% (11,672 to 13,492 tok/s per GPU) and took NVMe from 12.8% below DRAM to 0.8% above. The setting is only honored under a tier policy since <a href="https://github.com/ROCm/mori/pull/967" target="_blank" rel="noopener noreferrer">MoRI #967</a>, merged November 17; older builds silently keep 4 GiB.</li>
+<li><strong>Touch.</strong> GPU-side prefix hits are invisible to the pool, so it evicts the hottest prefixes first. Reporting them (<a href="https://github.com/ROCm/mori/pull/779" target="_blank" rel="noopener noreferrer">MoRI #779</a>, merged) added 2.1% and 3.9% in two tests and roughly halved p99 TTFT.</li>
+</ul>
+<h2>6. What this does not show</h2>
+<ul>
+<li>Every run used UMBP on MI355X. No other hardware or pool implementation on the same harness.</li>
+<li>In the same-size runs the pool served at most 16% of prompt tokens. Read-heavy cases were not compared.</li>
+<li>Kimi-K3 stores about 14 KB of KV per token. A dense model without MLA stores many times more and needs that much more drive bandwidth.</li>
+<li>Most results are single runs. The largest real NVMe pool was 4.6 TB; the day-long pool is arithmetic.</li>
+<li>The costs leave out power, rack space and servers. I have not run any of this.</li>
+</ul>
+<h2>My take</h2>
+<p>NVMe matching DRAM at the same size is less surprising than it sounds once hit rate drives throughput and async loads hide in the prefill queue. The useful part is the reframing: for an agentic KV tier, capacity is nearly free on flash, and the budget you are spending is drive writes. Put the effort into cutting checkpoint writes and spreading them over enough drives, and treat drive endurance as a first-class line in the sizing sheet.</p>
+<h2>Sources</h2>
+<ul>
+<li>vLLM blog, "Skip the DRAM Tier: MoRI UMBP Runs the Agentic KV Cache on NVMe" (Nov 23, 2026): https://vllm.ai/blog/2026-11-23-skip-the-dram-tier</li>
+<li>MoRI repository: https://github.com/ROCm/mori</li>
+<li>MoRI UMBP pure-SSD mode guide: https://github.com/ROCm/mori/blob/main/src/umbp/doc/pure-ssd-mode.md</li>
+<li>MoRI #967 (SSD settings under a tier policy): https://github.com/ROCm/mori/pull/967</li>
+<li>MoRI #779 (touch): https://github.com/ROCm/mori/pull/779</li>
+<li>vLLM #61789 (UMBP connector series, part 1): https://github.com/vllm-project/vllm/pull/61789</li>
+<li>SemiAnalysis AgentX: https://inferencex.semianalysis.com/agentx</li>
+<li>WEKA kvlab: https://github.com/weka/kvlab</li>
+<li>DatacenterDisk AI memory capex calculator: https://datacenterdisk.com/tools/ai-memory-capex-calculator/</li>
+<li>Gandalf paper (arXiv 2610.30791): https://arxiv.org/abs/2610.30791</li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
