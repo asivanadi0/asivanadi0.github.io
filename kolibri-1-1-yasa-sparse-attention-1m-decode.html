@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kolibri 1.1's Sparse Attention: 14x Decode at 1M Tokens, and Where the Remaining Time Goes — Anpoo Sivanadi</title>
+  <meta name="description" content="On November 25 Aleph Alpha published YASA: How Sparse Attention Made Kolibri 1.1 up to 14x More Efficient, the design write-up behind the Kolibri 1.1 weights released two days earlier under Apache 2.0." />
+  <link rel="canonical" href="https://asivanadi0.github.io/kolibri-1-1-yasa-sparse-attention-1m-decode.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Kolibri 1.1's Sparse Attention: 14x Decode at 1M Tokens, and Where the Remaining Time Goes — Anpoo Sivanadi" />
+  <meta property="og:description" content="On November 25 Aleph Alpha published YASA: How Sparse Attention Made Kolibri 1.1 up to 14x More Efficient, the design write-up behind the Kolibri 1.1 weights released two days earlier under Apache 2.0." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/kolibri-1-1-yasa-sparse-attention-1m-decode.html" />
+  <meta property="article:published_time" content="2026-11-29T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Kolibri 1.1's Sparse Attention: 14x Decode at 1M Tokens, and Where the Remaining Time Goes</h1>
+        <p class="article-meta">
+          <time datetime="2026-11-29T18:00:00-08:00">29 November 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On November 25 Aleph Alpha published <a href="https://aleph-alpha.com/en/blog/sparse-attention-in-kolibri-1-1/" target="_blank" rel="noopener noreferrer">YASA: How Sparse Attention Made Kolibri 1.1 up to 14x More Efficient</a>, the design write-up behind the <a href="https://huggingface.co/Aleph-Alpha/Kolibri-1.1" target="_blank" rel="noopener noreferrer">Kolibri 1.1</a> weights released two days earlier under Apache 2.0. I wrote about <a href="https://asivanadi0.github.io/aleph-alpha-kolibri-1.html" target="_blank" rel="noopener noreferrer">Kolibri-1</a> in October, when its answer to long context was sliding-window attention in 40 of 50 layers and plain dense attention in the other 10. Version 1.1 keeps the sliding windows and replaces those 10 dense layers. The post is unusually complete: serving numbers, per-component kernel timings, a cache breakdown, and the quality cost.</p>
+<h2>1. The headline numbers</h2>
+<p>All measured by Aleph Alpha on four NVIDIA B300 GPUs with vLLM 0.33, expert parallelism over four GPUs (EP4), FlashInfer MoE, 16,384 batched tokens and prefix caching on, using the released post-trained checkpoints. Decode is tokens per second per GPU at the largest batch that fits in memory; prefill is time to first token for one request.</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th style="text-align: right;">Context</th>
+<th style="text-align: right;">Decode, Kolibri 1</th>
+<th style="text-align: right;">Decode, Kolibri 1.1</th>
+<th style="text-align: right;">Prefill, Kolibri 1</th>
+<th style="text-align: right;">Prefill, Kolibri 1.1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">16k</td>
+<td style="text-align: right;">20,905</td>
+<td style="text-align: right;">32,846</td>
+<td style="text-align: right;">0.242 s</td>
+<td style="text-align: right;">0.239 s</td>
+</tr>
+<tr>
+<td style="text-align: right;">64k</td>
+<td style="text-align: right;">6,854</td>
+<td style="text-align: right;">27,613</td>
+<td style="text-align: right;">1.04 s</td>
+<td style="text-align: right;">0.972 s</td>
+</tr>
+<tr>
+<td style="text-align: right;">256k</td>
+<td style="text-align: right;">1,734</td>
+<td style="text-align: right;">17,563</td>
+<td style="text-align: right;">6.97 s</td>
+<td style="text-align: right;">4.01 s</td>
+</tr>
+<tr>
+<td style="text-align: right;">1M</td>
+<td style="text-align: right;">483</td>
+<td style="text-align: right;">6,777</td>
+<td style="text-align: right;">76 s</td>
+<td style="text-align: right;">17.3 s</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>That is 1.6x, 4.0x, 10.1x and 14.0x on decode, and no prefill gain until long contexts, reaching 4.4x at 1M. The post is honest about short prompts: selecting tokens costs work, and on a short prefill that work can cost more than it saves.</p>
+<p>The model card puts the footprint at about 77.6 GB (75B total, 3.44B active per token), with one B200 or one B300 as the minimum and two H100 SXM5s or two H200s on Hopper.</p>
+<h2>2. What changed in the ten layers</h2>
+<p>YASA (Yet Another Sparse Attention) does three things.</p>
+<ul>
+<li><strong>A tied indexer.</strong> There is no separate indexer network. Key-value head 0 and the 12 query heads that share it do the scoring, using the mean of ReLU(q·k) over those 12 heads. One selection serves all four key-value groups. Because the indexer is part of the real attention, it trains through the normal backward pass, with no KL loss to mirror the main heads. The post says that on the same tokens this scoring costs one eighth of the FLOPs and cache read of the main attention.</li>
+<li><strong>Two-step selection.</strong> A coarse step scores blocks of 16 tokens by one compressed key each (the block's mean key) and keeps 1,024 blocks, a pool of 16,384 tokens. A fine step picks 2,048 tokens from that pool. Attention then runs over 2,184 tokens: 8 sink tokens, the 2,048 selected, and the 128 most recent. Only the coarse step grows with context, and it runs on a sequence 16 times shorter.</li>
+<li><strong>Indexers and reindexers.</strong> Layers 5, 15, 20 and 30 are indexers. The other six sparse layers are reindexers: they take the pool of the previous indexer and run only the fine step with their own queries.</li>
+</ul>
+<p>The cache side gets two more changes. Full-length caches drop from FP8 to NVFP4 (attention still runs in BF16 after dequantizing; the indexer matmuls run in NVFP4), and only layers 5, 20, 25 and 30 produce a full-length cache. The other six sparse layers read a producer's cache with their own query and output matrices. Since every producer sits in the first 30 layers, prefill runs only those 30 over the whole prompt, which is 1.87B of the 3.44B active parameters. The last 20 layers see only the final 8,193 tokens.</p>
+<h2>3. Checking the accounting</h2>
+<p>All of the following is my arithmetic on the post's chart values.</p>
+<ul>
+<li><strong>Selection placement.</strong> At 1M on one B200 at batch 64, an indexer layer takes 129 µs and a reindexer 33.9 µs. Ten indexers would be 1.29 ms; four indexers plus six reindexers come to about 0.72 ms. Both match the post's own figures.</li>
+<li><strong>Key compression.</strong> Scoring compressed block keys instead of every key cut one indexer layer at 1M from 784 µs to 128 µs, about 6.1x.</li>
+<li><strong>Cache size at 1M.</strong> The full-length caches go from 10.7 GB in FP8 to 6.8 GB in NVFP4, then to 2.7 GB with sharing. The second step is a factor of 0.40, exactly four producers out of ten layers. The post's total per sequence is 10.8 GB for Kolibri 1 and 2.8 GB for Kolibri 1.1, about 3.9x less.</li>
+<li><strong>Cache read per decode step at 1M.</strong> 10.8 GB for Kolibri 1, 0.0852 GB for Kolibri 1.1, about 127x less. Attention FLOPs per token fall from 129G to 1.94G, about 66x.</li>
+</ul>
+<h2>4. Why 127x less reading becomes 14x more throughput</h2>
+<p>This is the gap I would want any capacity planner to see. Decode at 1M reads about 127x less cache per step, yet throughput rises 14x, and Kolibri 1.1 still loses about 79% of its 16k decode rate by 1M (32,846 down to 6,777 tokens per second per GPU, by my arithmetic). Kolibri 1 loses 98%.</p>
+<p>My read of where the rest goes, using the post's own measurements:</p>
+<ul>
+<li><strong>Capacity, not bandwidth.</strong> Selection cuts the cache read, not the cache size. As the post puts it, different queries pull different parts of the cache, so every token stays resident. The throughput test uses the largest batch that fits, so at 1M the batch is set by 2.8 GB per sequence. That is 3.9x better than Kolibri 1, far less than the 127x on reads.</li>
+<li><strong>Sliding windows are now visible.</strong> The post's per-component decode timing on a B200 at batch 64, summed over all 50 layers, rises from 1.20 ms at the shortest context shown to 1.66 ms at 1M by my sum. At 1M the sliding-window layers take 0.56 ms of that, about a third, with 0.38 ms for attention over selected tokens, 0.34 ms for fine selection and 0.38 ms for coarse selection. The authors call sliding-window attention a significant part of decode time. Their cache stays in BF16, partly because FP8 or FP4 gave no speedup in the kernels used.</li>
+<li><strong>Weights.</strong> With fewer sequences in flight, each step's weight reads are shared across fewer tokens. The post describes this effect but does not quantify it at 1M.</li>
+</ul>
+<p>The post's theoretical comparison at 1M (served precision, their accounting) makes the same point across models. Kolibri 1.1 reads the least cache per step of the five models shown, 0.0852 GB against 0.191 GB for DeepSeek V4.1-Flash and 1.69 GB for Qwen3.8-Flash-Next. But DeepSeek V4.1-Flash holds 0.936 GB per 1M sequence, about a third of Kolibri 1.1's 2.77 GB. For a long-context fleet, that second column decides how many sessions share a node.</p>
+<h2>5. What it cost in quality</h2>
+<ul>
+<li><strong>Base model.</strong> 1.5 points below Kolibri 1 overall in English and 1.7 in German, on knowledge, math and code.</li>
+<li><strong>Post-trained.</strong> 73.2% against 66.6% on the model card's overall score. The authors say this reflects better post-training as well, not sparse attention alone. They suggest faster rollouts may have kept RL closer to on-policy, and label that a hypothesis.</li>
+<li><strong>RULER.</strong> Within about a point up to 16k, 0.3 points ahead at 128k, and behind elsewhere: 2.5 points at 32k, 3.0 at 256k and 2.1 at 1M (70.5 against 72.6). Both models trained to 256k, and the model card recommends staying at or below 262,144 tokens for complex tasks.</li>
+</ul>
+<p>The adaptation was not free either: 805B tokens of continued mid-training (about a quarter of Kolibri 1's 3.4T) plus a 201B-token long-context stage, with NVFP4 fake quantization on keys, values and indexer inputs during training. Initializing the shared caches from all layers of each group instead of copying the producer cut the loss increase from sharing from 2.31 to 0.62 bits per byte before any training.</p>
+<h2>6. What this does not show</h2>
+<ul>
+<li>All serving numbers are Aleph Alpha's, on their own plugin and harness. I have not run any of this.</li>
+<li>Throughput was measured on B300 and kernel timings on B200. There are no Hopper numbers, though H100 and H200 are listed as supported. The indexer runs its matmuls in NVFP4, so I would want to see how that path does on hardware without FP4 tensor cores.</li>
+<li>Decode throughput is at the largest batch that fits, which folds capacity into speed. I did not find per-request decode latency at 1M.</li>
+<li>Serving needs Aleph Alpha's <a href="https://github.com/Aleph-Alpha/aleph-alpha-inference" target="_blank" rel="noopener noreferrer">aleph-alpha-inference</a> vLLM plugin, and the published evals hold only for the unquantized model on vLLM.</li>
+</ul>
+<h2>My take</h2>
+<p>The useful lesson is not the 14x. It is the decode breakdown. Once a sparse indexer takes long-context attention off the bandwidth bill, the next limits are cache residency and the layers nobody thought about, here the BF16 sliding windows. If I were planning a 1M-context deployment around a model like this, I would size nodes by gigabytes of cache per session first and by cache read second. I would also watch the sliding-window kernels, because they are now a third of the attention time.</p>
+<h2>Sources</h2>
+<ul>
+<li>Aleph Alpha, "YASA: How Sparse Attention Made Kolibri 1.1 up to 14x More Efficient" (Nov 25, 2026): https://aleph-alpha.com/en/blog/sparse-attention-in-kolibri-1-1/</li>
+<li>Kolibri 1.1 model card: https://huggingface.co/Aleph-Alpha/Kolibri-1.1</li>
+<li>aleph-alpha-inference (Kolibri vLLM plugin): https://github.com/Aleph-Alpha/aleph-alpha-inference</li>
+<li>RULER benchmark code: https://github.com/NVIDIA/RULER</li>
+<li>My earlier post on Kolibri-1: https://asivanadi0.github.io/aleph-alpha-kolibri-1.html</li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
