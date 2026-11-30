@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Safety Probes Inside SGLang: What Project Iris Costs on Four B300s — Anpoo Sivanadi</title>
+  <meta name="description" content="This morning the SGLang team and Reflection published Safety monitoring in SGLang, and Reflection published the probe itself in Iris Cyber Probe." />
+  <link rel="canonical" href="https://asivanadi0.github.io/sglang-project-iris-activation-monitor-overhead.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Safety Probes Inside SGLang: What Project Iris Costs on Four B300s — Anpoo Sivanadi" />
+  <meta property="og:description" content="This morning the SGLang team and Reflection published Safety monitoring in SGLang, and Reflection published the probe itself in Iris Cyber Probe." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/sglang-project-iris-activation-monitor-overhead.html" />
+  <meta property="article:published_time" content="2026-11-30T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Safety Probes Inside SGLang: What Project Iris Costs on Four B300s</h1>
+        <p class="article-meta">
+          <time datetime="2026-11-30T06:00:00-08:00">30 November 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>This morning the SGLang team and Reflection published <a href="https://www.lmsys.org/blog/2026-11-30-project-iris/" target="_blank" rel="noopener noreferrer">Safety monitoring in SGLang</a>, and Reflection published the probe itself in <a href="https://reflection.ai/blog/iris-cyber-probe" target="_blank" rel="noopener noreferrer">Iris Cyber Probe</a>. I wrote about <a href="https://asivanadi0.github.io/reflection-beam-501b.html" target="_blank" rel="noopener noreferrer">Beam</a>, Reflection's 501B-total, 23B-active open-weight MoE, when it was announced in October. This release is a serving-engine feature, not a model: a small classifier reads Beam's hidden states during generation and scores every token, so an application can stop or escalate a response partway through.</p>
+<p>What interested me is the engineering. A stateful probe needs per-sequence history, and an engine that reuses prefixes, offloads to host memory and moves KV between workers has many places where that history can fall out of step.</p>
+<h2>1. What runs where</h2>
+<p>There are two kinds of monitor and one separate classifier.</p>
+<ul>
+<li><strong>Stateless monitors.</strong> A linear or small MLP probe reads selected layers' hidden states for the current token only. They run on the serving GPU in eager mode and inside the decode and verify CUDA graphs, and SGLang reserves their buffers before it sizes the KV cache.</li>
+<li><strong>Stateful monitors.</strong> The released probe, <a href="https://huggingface.co/reflection/Iris-Cyber-Probe" target="_blank" rel="noopener noreferrer">Iris-Cyber-Probe</a>, has 349,697 parameters. Per its model card, it reads the residual entering layer 26, applies RMS normalization, projects to 64 features, and runs a minGRU with 128 memory values. SGLang runs only the feature projection on the serving GPU and streams the features for committed tokens over ZeroMQ to a separate scoring process, which holds the recurrent state in host RAM.</li>
+<li><strong>Iris Content Guard.</strong> A standalone <a href="https://huggingface.co/reflection/Iris-Content-Guard" target="_blank" rel="noopener noreferrer">token classifier</a> for logged conversations: an 18-layer MoE with 28.7B parameters, about 3.2B active, that fits on one 80 GB H100. It returns 28 sigmoid outputs per token, 14 harm categories each for the request and the response, through an extended <code>/v1/classify</code>.</li>
+</ul>
+<p>The key design choice is the <strong>16-byte computation ID</strong> attached to each cached token. The post explains why the probe history cannot be keyed by token text: recomputing the same prompt under a different batch shape can shift activations in reduced precision. So the scorer keys history by these IDs, which follow the KV cache through prefix reuse, retraction, HiCache, unified KV memory and prefill-decode transfers over Mooncake or NIXL. If an ID is missing on a prefix hit, the scorer marks downstream scores unavailable instead of guessing. The engine itself holds no probe state.</p>
+<p>By my arithmetic, 16 bytes for each of the 7,332,992 tokens of KV capacity in their test is about 117 MB. The bookkeeping is not what matters. The history store is.</p>
+<h2>2. The overhead numbers</h2>
+<p>All on four NVIDIA B300s serving Beam 1.0 NVFP4 with TP4 and DFLASH speculative decoding at block size 8, 8,192 input and 1,024 output tokens.</p>
+<p><strong>Stateless monitors</strong> (three counterbalanced repetitions against upstream main, medians):</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Configuration</th>
+<th style="text-align: right;">C8 throughput</th>
+<th style="text-align: right;">C32 throughput</th>
+<th style="text-align: right;">C128 throughput</th>
+<th style="text-align: right;">KV capacity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Upstream main</td>
+<td style="text-align: right;">1,095.8 tok/s</td>
+<td style="text-align: right;">2,339.2 tok/s</td>
+<td style="text-align: right;">4,013.7 tok/s</td>
+<td style="text-align: right;">7,332,992</td>
+</tr>
+<tr>
+<td>Monitors off</td>
+<td style="text-align: right;">+0.14%</td>
+<td style="text-align: right;">+0.03%</td>
+<td style="text-align: right;">0.01% lower</td>
+<td style="text-align: right;">unchanged</td>
+</tr>
+<tr>
+<td>1-tap MLP, layer 30, width 128</td>
+<td style="text-align: right;">0.47% lower</td>
+<td style="text-align: right;">0.36% lower</td>
+<td style="text-align: right;">0.58% lower</td>
+<td style="text-align: right;">unchanged</td>
+</tr>
+<tr>
+<td>8-tap linear, layers 6 to 48</td>
+<td style="text-align: right;">2.10% lower</td>
+<td style="text-align: right;">2.05% lower</td>
+<td style="text-align: right;">2.01% lower</td>
+<td style="text-align: right;">7,331,584</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>With nothing configured, the monitor paths are skipped and the numbers stay within noise. The 8-tap probe runs on every DFLASH verify step and costs about 2%. Its KV loss is 1,408 tokens by my arithmetic, which the post rounds to 0.02%.</p>
+<p><strong>Stateful monitor</strong> (one minGRU probe, concurrency 128, two 10-minute trials per placement against a no-scoring control, zero failed requests and zero missing scores in both):</p>
+<ul>
+<li>Scorer sharing GPU 3, four GPUs total: 4.81% throughput loss, median TPOT up 4.78%, P99 extra completion wait 0.436 s (1.852 s max).</li>
+<li>Scorer on a dedicated fifth GPU: 0.71% throughput loss, median TPOT up 0.52%, P99 extra wait 0.349 s (1.686 s max).</li>
+</ul>
+<p>My arithmetic on the completed requests (5,829 dedicated against 5,596 shared) gives a ratio of 1.042, against 1.043 implied by the two loss figures. Reflection's own post reports a separate AgentX measurement: 0.6% output throughput loss at 64 concurrent users with the extra GPU, and median time to first token up 60 ms with dedicated scoring and 97 ms with shared scoring.</p>
+<h2>3. Which placement is cheaper</h2>
+<p>A dedicated GPU keeps the total loss under 1%. Per GPU the picture is different, and per GPU is how I would pay for it.</p>
+<p>My arithmetic, normalizing the no-scoring baseline to 1.0 over four GPUs:</p>
+<ul>
+<li><strong>Shared:</strong> 0.952 of baseline output on four GPUs, 4.8% less per GPU.</li>
+<li><strong>Dedicated:</strong> 0.993 of baseline output on five GPUs, about 20.6% less per GPU.</li>
+<li>The fifth GPU adds about 4.3% more total output than the shared setup. That is about 16% of what one serving GPU produces.</li>
+</ul>
+<p>So if the fifth device is another B300, sharing is clearly cheaper for throughput per dollar. The dedicated setup makes sense in two cases. One is when latency matters more than cost: the shared setup adds 4.78% to median TPOT, the dedicated one adds 0.52%. The other is when the scorer can run on a much cheaper accelerator. The post does not test whether a smaller card can handle it. For a 128-value minGRU I would expect it to, but that is my guess, not a result.</p>
+<h2>4. The eviction problem</h2>
+<p>The most useful section for operators covers coverage, not speed. The KV cache and the scorer's host-RAM history evict on separate schedules. Under plain LRU, the scorer can drop a minGRU state while the matching prefix is still hot in SGLang's radix tree, and later prefix hits then have no history to continue from.</p>
+<p>The fix: SGLang passes its KV page size to the scorer at request start. The default 9 GiB budget keeps 1 GiB for cached input-token scores and splits the other 8 GiB into a protected queue (up to half) for KV page boundaries and reused prefixes, plus an ordinary LRU queue for interior tokens, which is evicted first.</p>
+<p>In a matched six-hour AgentX run at concurrency 64 on four B300s, with the scorer sharing GPU 3:</p>
+<ul>
+<li><strong>Plain LRU:</strong> 67,233 requests completed, 81.52% with all scores, 18.38% of 59,528,877 output tokens without valid scores. That is about 10.9 million unscored tokens by my arithmetic. 12,422 requests missed on a prefix and 5 on overflow; 12,427 of 67,233 is 18.48%, which matches the post's 81.52%.</li>
+<li><strong>Protected history:</strong> 67,846 requests, 100% scored, 59,953,778 output tokens, 0% missing. Peak sampled scorer RSS was 8.79 GiB against 9.54 GiB for LRU.</li>
+</ul>
+<p>The authors note these runs measure coverage, not speed (the protected run's client ran out of memory in postprocessing, so coverage came from checksum-verified raw logs). My read: for an agentic workload with heavy prefix reuse, a safety monitor that silently skips about a fifth of output tokens is worse than none, because it looks like it is working. The eviction policy matters more than the probe's overhead.</p>
+<h2>5. What the probe buys</h2>
+<p>From the LMSYS post, the stateful minGRU against a stateless MLP baseline: chunk partial AUROC 0.884 against 0.835, chunk recall 65.0% against 50.3% at the 1% setting and 93.1% against 83.3% at the 5% setting. That is a gain of 14.7 and 9.8 points by my arithmetic, which is the case for building the separate scorer at all.</p>
+<p>Reflection's post adds that at the 5% setting the strongest open LLM classifier it tested caught 72.7% of harmful chunks. Replaying recorded attacks from Gray Swan's Shade red-teaming agent, estimated attack success fell from 8.27% to 0.56%, about 15x lower by my arithmetic. Reflection itself notes that replaying recorded attacks does not test an attacker adapting to the monitor. All detection numbers are Reflection's own, on its own test set.</p>
+<h2>6. What it does not support yet</h2>
+<ul>
+<li><strong>MLA models.</strong> Stateful monitors need a full-attention MHA or GQA cache, including hybrid sliding-window models with full-attention layers. DeepSeek, Kimi and MLA-based GLM variants are not supported, because MLA caches a compressed latent per token.</li>
+<li><strong>Data-parallel attention.</strong> Not supported for stateful monitors (<code>--attn-dp-size</code> above 1), so the post says Beam's high-throughput cookbook recipes cannot run the probe. TP-only recipes are required.</li>
+<li><strong>Other parallelism.</strong> Pipeline parallelism, context parallelism, two-batch overlap and non-CUDA backends are not supported. Prefill-decode disaggregation needs matching attention TP sizes on both sides.</li>
+<li><strong>Operations.</strong> Restarting the scorer drops undelivered scores. Built-in recovery covers one engine replica. SGLang refuses online weight updates while monitors are configured.</li>
+</ul>
+<h2>My take</h2>
+<p>The 0.71% figure will get quoted, but the per-GPU cost of the dedicated placement is closer to 20%. The shared placement at 4.81% is the honest default unless the scorer can live on a cheap device. The real contribution is the computation-ID design and the protected eviction queue. Together they let a stateful monitor survive prefix caching, which is exactly the feature that makes agentic serving cheap. The MLA and attention-DP gaps leave out a large share of today's high-throughput deployments, so I would treat this as a working pattern for GQA models now and watch those two items before planning around it.</p>
+<h2>Sources</h2>
+<ul>
+<li>SGLang Team and Reflection, "Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification" (Nov 30, 2026): https://www.lmsys.org/blog/2026-11-30-project-iris/</li>
+<li>Reflection, "Iris Cyber Probe: Monitoring activations for real-time detection of cyber misuse" (Nov 30, 2026): https://reflection.ai/blog/iris-cyber-probe</li>
+<li>Iris Cyber Probe model card: https://huggingface.co/reflection/Iris-Cyber-Probe</li>
+<li>Iris Content Guard model card: https://huggingface.co/reflection/Iris-Content-Guard</li>
+<li>SGLang RFC #46678, activation monitors: https://github.com/sgl-project/sglang/issues/46678</li>
+<li>My earlier post on Beam: https://asivanadi0.github.io/reflection-beam-501b.html</li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
