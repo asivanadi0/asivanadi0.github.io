@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vLLM Suffix Decoding Moves to the GPU, and the Default Setting Loses Under Load — Anpoo Sivanadi</title>
+  <meta name="description" content="Today the vLLM team published Suffix Decoding on the GPU: Draft-Model-Free Speculation in vLLM&#x27;s Model Runner V2." />
+  <link rel="canonical" href="https://asivanadi0.github.io/vllm-suffix-decoding-adaptive-verification.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="vLLM Suffix Decoding Moves to the GPU, and the Default Setting Loses Under Load — Anpoo Sivanadi" />
+  <meta property="og:description" content="Today the vLLM team published Suffix Decoding on the GPU: Draft-Model-Free Speculation in vLLM&#x27;s Model Runner V2." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/vllm-suffix-decoding-adaptive-verification.html" />
+  <meta property="article:published_time" content="2026-11-30T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>vLLM Suffix Decoding Moves to the GPU, and the Default Setting Loses Under Load</h1>
+        <p class="article-meta">
+          <time datetime="2026-11-30T18:00:00-08:00">30 November 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Today the vLLM team published <a href="https://blog.vllm.ai/blog/2026-11-30-suffix-decoding-mrv2" target="_blank" rel="noopener noreferrer">Suffix Decoding on the GPU: Draft-Model-Free Speculation in vLLM's Model Runner V2</a>. I mentioned the change in one line in my <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">v0.34.0 upgrade notes</a>, where it showed up as <a href="https://github.com/vllm-project/vllm/pull/60339" target="_blank" rel="noopener noreferrer">PR 60339</a>. The post has the measurements behind it, and the most useful thing in it is a result the headline does not lead with: the out-of-the-box configuration can be slower than not speculating at all.</p>
+<h2>1. What changed</h2>
+<p><a href="https://arxiv.org/abs/2411.04975" target="_blank" rel="noopener noreferrer">SuffixDecoding</a> needs no draft model. It finds the longest earlier occurrence of the text the model just produced, in the request's own prompt and output and in responses to earlier requests, and proposes what followed. Until v0.34.0, vLLM did this with the CPU suffix tree from Snowflake's <a href="https://github.com/snowflakedb/ArcticInference" target="_blank" rel="noopener noreferrer">Arctic Inference</a>. That needed the sampled tokens on the host every step, so it ran only on the V1 runner with async scheduling off. V1 is gone in v0.34.0, so suffix decoding needed a GPU design.</p>
+<p>The new speculator, per the post:</p>
+<ul>
+<li><strong>Own history.</strong> A Triton kernel finds the longest suffix of the request's tokens seen earlier, up to 24 tokens, newest occurrence first.</li>
+<li><strong>Cross-request corpus.</strong> Finished responses go into a GPU ring buffer of 1,048,576 tokens by default. Every position is indexed in two hash tables keyed on the previous 2 and 4 tokens. Each bucket has 8 slots, one per recent document.</li>
+<li><strong>Lookup and verify.</strong> A request hashes its last 2 and last 4 tokens, which gives up to 16 candidates (my arithmetic: 2 tables times 8 slots). Each candidate is compared backwards against the real history, so collisions and overwritten entries drop out as zero-length matches.</li>
+<li><strong>Vote.</strong> Candidates vote on the continuation token by token, and the longer of the corpus draft and the own-history draft wins.</li>
+<li><strong>Fixed width.</strong> The draft is always k tokens (default 8). Slots with no match are filled with the last sampled token, so shapes stay static for CUDA graphs and async scheduling.</li>
+</ul>
+<p>That last point is the catch. Filler slots still cost verification compute.</p>
+<h2>2. What the hash index costs in acceptance</h2>
+<p>The authors replayed 21,299 greedy Qwen2.5-1.5B requests (5.1M output tokens) in waves of 64 with a 1M-token corpus and k=8:</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Drafter</th>
+<th style="text-align: right;">Mean tokens per step</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Own history only</td>
+<td style="text-align: right;">1.651</td>
+</tr>
+<tr>
+<td>New GPU implementation</td>
+<td style="text-align: right;">1.937</td>
+</tr>
+<tr>
+<td>Exact corpus search, same vote (upper bound)</td>
+<td style="text-align: right;">1.956</td>
+</tr>
+<tr>
+<td>Arctic Inference, k=8</td>
+<td style="text-align: right;">1.923</td>
+</tr>
+<tr>
+<td>Arctic Inference, k=24</td>
+<td style="text-align: right;">1.948</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>By my arithmetic the hash index is 0.97% below exact search, which matches the post's "about 1%". The corpus adds 0.286 tokens per step over own-history only, a 17.3% gain. So the GPU port gives up almost nothing in acceptance. The speed story is about verification cost, not drafting quality.</p>
+<h2>3. The default is a trap under load</h2>
+<p>Hardware was NVIDIA L4, one GPU per run, bf16, greedy decoding up to 256 output tokens. Each point is one run. Offline throughput for Qwen2.5-7B, in output tokens per second:</p>
+<div class="table-wrap" role="region" aria-label="Table 2" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Config</th>
+<th style="text-align: right;">1</th>
+<th style="text-align: right;">8</th>
+<th style="text-align: right;">32</th>
+<th style="text-align: right;">64</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v0.33.0 no speculation</td>
+<td style="text-align: right;">17.6</td>
+<td style="text-align: right;">120.2</td>
+<td style="text-align: right;">399.1</td>
+<td style="text-align: right;">684.0</td>
+</tr>
+<tr>
+<td>v0.33.0 Arctic (best of k=24, k=8)</td>
+<td style="text-align: right;">23.8</td>
+<td style="text-align: right;">154.9</td>
+<td style="text-align: right;">485.9</td>
+<td style="text-align: right;">719.4</td>
+</tr>
+<tr>
+<td>v0.34.0 suffix, default</td>
+<td style="text-align: right;">25.2</td>
+<td style="text-align: right;">154.3</td>
+<td style="text-align: right;">326.1</td>
+<td style="text-align: right;">390.8</td>
+</tr>
+<tr>
+<td>v0.34.0 suffix plus adaptive verification</td>
+<td style="text-align: right;">24.6</td>
+<td style="text-align: right;">175.6</td>
+<td style="text-align: right;">510.8</td>
+<td style="text-align: right;">806.8</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>My arithmetic from that table: at 64 concurrent requests the default is 0.571 of no speculation, 42.9% lower. At 32 it is 0.817. Adaptive verification reaches 1.18 of no speculation at 64, and 1.12 of Arctic, which matches the post's 1.12.</p>
+<p>Online serving with <code>vllm serve</code> and <code>vllm bench serve</code> tells the same story, as throughput relative to no speculation:</p>
+<div class="table-wrap" role="region" aria-label="Table 3" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Concurrency</th>
+<th style="text-align: right;">1</th>
+<th style="text-align: right;">8</th>
+<th style="text-align: right;">32</th>
+<th style="text-align: right;">64</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>v0.33.0 Arctic</td>
+<td style="text-align: right;">1.32x</td>
+<td style="text-align: right;">1.37x</td>
+<td style="text-align: right;">1.24x</td>
+<td style="text-align: right;">1.09x</td>
+</tr>
+<tr>
+<td>v0.34.0 default</td>
+<td style="text-align: right;">1.49x</td>
+<td style="text-align: right;">1.37x</td>
+<td style="text-align: right;">0.84x</td>
+<td style="text-align: right;">0.65x</td>
+</tr>
+<tr>
+<td>v0.34.0 plus adaptive verification</td>
+<td style="text-align: right;">1.45x</td>
+<td style="text-align: right;">1.44x</td>
+<td style="text-align: right;">1.35x</td>
+<td style="text-align: right;">1.22x</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>At one request the default is the best setting. At 64 it is 0.65x, and adaptive verification is 1.88x of the default (my arithmetic, 1.22 divided by 0.65). The post says the same thing in words: verifying all 8 slots every step falls well below no speculation from about 32 concurrent requests up.</p>
+<p>The reason is mechanical. Under load the verify pass already has a full batch, and each filler slot that cannot be accepted still burns tokens in that pass. Adaptive verification learns, online and per draft source, match-length bucket and position, how likely each slot is to be accepted. It uses integer counters with Laplace smoothing, halved every 1,024 steps. Then it picks per batch how many slots are worth verifying at the current batch size. At low concurrency it verifies nearly everything. Under load it trims the tail.</p>
+<h2>4. Reading the 256-concurrency number carefully</h2>
+<p>The 1.5B table goes to 256 concurrent requests. Raw numbers: no speculation 4,181 tokens per second, default 2,100, adaptive verification 5,104, Arctic 3,502. Dividing the raw cells, adaptive verification looks like 1.22x of no speculation (my arithmetic). The post says 1.04x. The difference is the attention backend. Adaptive verification needs variable-length decode replay in CUDA graphs, which FlashAttention 3 on Hopper supports and the FlashAttention 2 path on L4 does not, so those runs use <code>TRITON_ATTN</code>. The post reports Triton alone is 1.09 to 1.19x faster than FlashAttention 2 at 128 to 256. Working backwards from the 1.04x, the same-backend no-speculation baseline is about 4,908 tokens per second, which is 1.17x of the 4,181 in the table (my arithmetic). So roughly 17 of the 22 points in the raw cell belong to the backend and the remaining 5 to speculation.</p>
+<p>I read that as a warning for anyone copying the table. Against Arctic on the same Triton backend, the post reports 1.19x and 1.33x faster at 128 and 256. Against no speculation under load it stays above 1, where Arctic drops to 0.84x.</p>
+<h2>5. Which workloads gain</h2>
+<p>Throughput relative to no speculation at concurrency 32:</p>
+<ul>
+<li><strong>RL rollouts</strong> (Qwen2.5-1.5B, GSM8K, 8 samples per prompt, temperature 1): Arctic 1.16x, default 0.92x, adaptive 1.47x. Eight samples of one prompt are what the corpus is built for. Adaptive verification is 1.60x of the default and 1.27x of Arctic (my arithmetic).</li>
+<li><strong>Multi-turn chat</strong> (Qwen2.5-7B, UltraChat): default 0.77x, adaptive 1.14x.</li>
+<li><strong>RAG and summarization</strong> (Spec-Bench): default 0.83x, adaptive 1.16x.</li>
+<li><strong>Templated VLM reports</strong> (Qwen2.5-VL-3B, 360 camera frames): Arctic 1.65x, adaptive 1.64x. This is a tie, which the post attributes plausibly to Arctic also indexing responses still being generated. The new corpus indexes only finished ones.</li>
+</ul>
+<p>Accuracy is unchanged. On GSM8K, 5-shot greedy on Qwen2.5-7B, every configuration scores 82.6 to 83.2%.</p>
+<h2>6. Costs you pay</h2>
+<ul>
+<li><strong>Time to first token.</strong> Median TTFT at one request is 126 ms against 73 ms without speculation, 53 ms more (my arithmetic), about one decode step. Time per output token at one request drops from 56 to 44 ms, 21.4% lower.</li>
+<li><strong>Memory.</strong> Defaults take 36 MB for the corpus and index. Per-request token history on the GPU is <code>max_num_seqs x max_model_len x 4</code> bytes, which I worked as exactly 32 MiB for 256 sequences at 32K.</li>
+<li><strong>Shared corpus.</strong> The corpus mixes responses across requests regardless of <code>cache_salt</code> or LoRA adapter. Output distribution does not change, but acceptance does, and acceptance shows up as decode speed. For isolation, the post says to set <code>suffix_decoding_corpus_tokens</code> to 0.</li>
+<li><strong>Seeded sampling.</strong> A fixed seed no longer gives reproducible samples, because drafts depend on earlier requests and the verified slot count depends on the batch. Reproducible runs need the corpus off and adaptive verification off.</li>
+<li><strong>Hardware caveat.</strong> Everything here is L4 with Qwen2.5 models up to 7B, one run per point. I would not assume the crossover near 32 requests holds on an H100 or for a 70B model. The ratio depends on how cheap an extra verified token is relative to a step, and that moves with the GPU and the model.</li>
+</ul>
+<h2>My take</h2>
+<p>The GPU port is a clean piece of engineering: no host sync, a fixed cost per request, 36 MB of state, and a 1% acceptance gap against exact search. But the practical lesson is about configuration. For any shared endpoint above about 8 to 32 concurrent requests, the post recommends enabling adaptive verification, and its own tables show the default going below no speculation at 32 and above. A team that flips <code>method: suffix</code> on a busy cluster and checks only a single-request benchmark will see a 1.49x win and ship a 0.65x regression at peak.</p>
+<p>I would test it on the RL rollout path first, since repeated samples of one prompt are the best case, and I would measure at the concurrency you actually run, on your own GPU. I would also watch for the in-flight indexing the authors list as future work, because it is where Arctic still ties or leads.</p>
+<h2>Sources</h2>
+<ul>
+<li>vLLM blog, <a href="https://blog.vllm.ai/blog/2026-11-30-suffix-decoding-mrv2" target="_blank" rel="noopener noreferrer">Suffix Decoding on the GPU: Draft-Model-Free Speculation in vLLM's Model Runner V2</a>, Nov 30, 2026</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/60339" target="_blank" rel="noopener noreferrer">vLLM PR 60339</a></li>
+<li><a href="https://github.com/vllm-project/vllm/releases/tag/v0.34.0" target="_blank" rel="noopener noreferrer">vLLM v0.34.0 release</a></li>
+<li><a href="https://github.com/snowflakedb/ArcticInference" target="_blank" rel="noopener noreferrer">Arctic Inference</a></li>
+<li><a href="https://arxiv.org/abs/2411.04975" target="_blank" rel="noopener noreferrer">SuffixDecoding: Extreme Speculative Decoding for Emerging AI Applications</a></li>
+<li><a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/suffix/" target="_blank" rel="noopener noreferrer">vLLM suffix decoding docs</a></li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">vLLM v0.34.0 upgrade notes</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
