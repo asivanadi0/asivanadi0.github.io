@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Amazon Ergo by the Bytes: 1.1T Parameters, 32 KiB of KV per Token, and a 10x That Averages 4.88x — Anpoo Sivanadi</title>
+  <meta name="description" content="On Dec 1 Amazon Frontier Model Research released Ergo, its first open-weights model, with day-0 serving posts from SGLang and vLLM." />
+  <link rel="canonical" href="https://asivanadi0.github.io/amazon-ergo-1-1t-moe-serving-by-the-bytes.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Amazon Ergo by the Bytes: 1.1T Parameters, 32 KiB of KV per Token, and a 10x That Averages 4.88x — Anpoo Sivanadi" />
+  <meta property="og:description" content="On Dec 1 Amazon Frontier Model Research released Ergo, its first open-weights model, with day-0 serving posts from SGLang and vLLM." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/amazon-ergo-1-1t-moe-serving-by-the-bytes.html" />
+  <meta property="article:published_time" content="2026-12-02T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Amazon Ergo by the Bytes: 1.1T Parameters, 32 KiB of KV per Token, and a 10x That Averages 4.88x</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-02T18:00:00-08:00">2 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On Dec 1 Amazon Frontier Model Research released <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener noreferrer">Ergo</a>, its first open-weights model, with day-0 serving posts from <a href="https://www.lmsys.org/blog/2026-12-01-amazon-ergo" target="_blank" rel="noopener noreferrer">SGLang</a> and <a href="https://blog.vllm.ai/blog/2026-12-01-amazon-ergo" target="_blank" rel="noopener noreferrer">vLLM</a>. For anyone who has to place 1.1 trillion parameters on real GPUs, the more useful material is in the serving posts and the <a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener noreferrer">config</a>, and the numbers there are consistent enough to check by hand. I did that.</p>
+<h2>1. The shape of the model</h2>
+<p>From the config and the vLLM parameter table:</p>
+<ul>
+<li>64 layers, hidden size 8,192, a 262,144-token vocabulary.</li>
+<li>Layer 0 is a dense MLP. Layers 1 to 63 are MoE, each with 256 routed experts (top 8) plus one shared expert. Experts are non-gated ReLU squared FFNs with intermediate size 4,096 (8,192 for the shared expert), and each expert's output gets its own RMSNorm before the weighted sum.</li>
+<li>Attention is GQA with 64 query heads, 8 KV heads and head dim 128. Three of every four layers use a 512-token sliding window with RoPE. Every fourth layer, 16 in total, is global attention with no positional encoding.</li>
+<li>1,048,576 tokens of context and 131,072 tokens of maximum output.</li>
+</ul>
+<p>The vLLM post breaks the 1,105.6B parameters down: routed experts 1,082.5B, attention 9.7B, shared experts 8.5B, embedding and LM head 4.3B (FP32), dense layer and norms 0.67B. By my arithmetic routed experts are 97.9% of the model. Each expert is two 8,192 by 4,096 matrices, 67.1M parameters, which matches 1,082.5B divided by 63 layers times 256 experts.</p>
+<p>The 55B active figure also checks out. Eight routed experts in 63 layers is 33.8B, plus the shared experts, attention, the 2.15B LM head and the dense layer, gives 54.8B (my arithmetic).</p>
+<p>On capability, Amazon's own runs put it at 74.2% on DeepSWE (Kimi K3.1 Pro 77.9%), 46.2% on Terminal-Bench 4.0 and 31.5% on FrontierSWE v2, the top open-weights score there. The model card lists two limits worth knowing before serving it: reasoning effort is fixed, so it always reasons and spends more output tokens on simple tasks, and scores on general knowledge and scientific reasoning are relatively lower because the release focused on coding and agent work.</p>
+<h2>2. Checkpoint sizes, and what a decode token reads</h2>
+<p>Only the routed experts are quantized. MXFP4 with one 8-bit scale per 32 values works out to 4.25 bits per weight (my arithmetic: 4 plus 8 divided by 32). With attention, shared experts and the dense layer in BF16 and the embeddings in FP32, I estimate 630 GB for the MXFP4 checkpoint against the 626 GB listed. The same method gives 1,171 GB for MXFP8 (listed 1.17 TB) and 2,220 GB for BF16 (listed 2.22 TB). All my arithmetic, all within 1%.</p>
+<p>The less obvious result is what one token reads at batch size 1 in MXFP4. My arithmetic, weights only:</p>
+<div class="table-wrap" role="region" aria-label="Table 1" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th style="text-align: right;">GB per token</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>8 routed experts in 63 layers (MXFP4)</td>
+<td style="text-align: right;">18.0</td>
+</tr>
+<tr>
+<td>Attention (BF16)</td>
+<td style="text-align: right;">19.4</td>
+</tr>
+<tr>
+<td>Shared experts (BF16)</td>
+<td style="text-align: right;">17.0</td>
+</tr>
+<tr>
+<td>LM head (FP32)</td>
+<td style="text-align: right;">8.6</td>
+</tr>
+<tr>
+<td>Dense layer (BF16)</td>
+<td style="text-align: right;">1.3</td>
+</tr>
+<tr>
+<td>Total</td>
+<td style="text-align: right;">64.3</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>About 72% of the bytes per token are the parts Amazon left unquantized. The experts are 98% of the parameters but only 28% of single-stream weight traffic. That explains why the kernel work in both posts targets the non-expert path as much as the MoE. SGLang shards the 2.1B-parameter LM head within each attention group. vLLM shards the FP32 logits across ranks. NVFP4 and mixed MXFP8 and NVFP4 checkpoints are listed as a fast follow.</p>
+<h2>3. The KV cache is small by design</h2>
+<p>Only the 16 global layers keep long-range KV. With FP8 KV that is 16 layers times 8 heads times 128 dims times 2 (K and V) times 1 byte, 32 KiB per token. A full 1M-token sequence needs 32 GiB, against 128 GiB if all 64 layers were global. Both match the SGLang post. The 48 sliding-window layers add a fixed 48 MiB per sequence at FP8, or 96 MiB in BF16 (my arithmetic).</p>
+<p>The two engines treat precision differently. SGLang's benchmark runs use an FP8 KV cache. vLLM quantizes only the 16 global layers and the 5 draft layers to FP8 and keeps the 48 sliding-window layers in BF16, which it says gives 1.91x the KV capacity at BF16 accuracy parity. That fits: the global layers are where the capacity goes at long context, and the window layers are a fixed cost.</p>
+<p>For agent traffic, prefix caching is what the KV budget is really for. SGLang reports a 99.04% to 99.08% prefix cache hit rate across 39,553 DeepSWE requests on 8 GB300 GPUs. On a 64-session agent benchmark with an 8.22M-token working set, spilling evicted KV to host memory (120 GiB per rank) raised the hit rate from 52.6% to 98.2% and cut step latency from 269 s to 75.3 s, 3.57x (my arithmetic).</p>
+<h2>4. Reading the 10x</h2>
+<p>The SGLang headline is that Vera Rubin NVL72 delivered up to 10x the throughput per GPU of GB300 NVL72 at the same per-user token rate. The same paragraph gives the better summary: the geometric mean ratio across the shared range of per-user rates is 4.88x, and at fixed throughput per GPU Vera Rubin gives 2.21x the per-user rate.</p>
+<p>The raw endpoints are even plainer:</p>
+<div class="table-wrap" role="region" aria-label="Table 2" tabindex="0">
+<table>
+<thead>
+<tr>
+<th>Point</th>
+<th style="text-align: right;">Vera Rubin NVL72</th>
+<th style="text-align: right;">GB300 NVL72</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Peak tokens/s per GPU</td>
+<td style="text-align: right;">76,115 (73.9 tok/s/user, 112 requests)</td>
+<td style="text-align: right;">43,874 (80.6 tok/s/user, 64 requests)</td>
+</tr>
+<tr>
+<td>Single request, tok/s</td>
+<td style="text-align: right;">655.3</td>
+<td style="text-align: right;">378.0</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>By my arithmetic both ratios are 1.73x. The 10x is a single point on the curve, at the high-interactivity end; the geometric mean and both endpoints are much lower. Two caveats from the post's own setup notes: throughput counts every token processed per GPU, including cached input tokens, and with 99% prefix hits most of those are cached. Each point is also the best configuration NVIDIA found at that concurrency, under a 10 second p90 TTFT limit.</p>
+<h2>5. DSpark carries the latency numbers</h2>
+<p>Ergo ships a 5-layer DSpark draft model (6.48 GB) that proposes 8 tokens per pass. Both engines report large gains:</p>
+<ul>
+<li><strong>SGLang, 8 GB300, batch 1 probe.</strong> 8.70 ms per token without speculation, 5.19 ms with an earlier draft, 3.78 ms with the released one. That is 2.30x, or about 265 tokens/s from 115 (my arithmetic). An earlier draft averaged about 2.9 accepted tokens per step.</li>
+<li><strong>vLLM, 8 B300, SPEED-Bench.</strong> Single user goes from 101.4 to 300.9 tok/s, 2.97x. At 256 concurrent requests aggregate throughput goes from 7,600 to 12,590 tok/s, 1.66x. With adaptive verification it reaches 14,368 tok/s, 1.89x of no speculation and 14.1% over fixed K=8.</li>
+</ul>
+<p>This is the same adaptive verification idea I looked at in vLLM's <a href="https://asivanadi0.github.io/vllm-suffix-decoding-adaptive-verification.html" target="_blank" rel="noopener noreferrer">suffix decoding post</a>: once a batch is compute-bound, verifying low-confidence tail tokens costs more than it saves. Here vLLM's defaults keep fixed K=8 because balanced decode for mixed 1M-context batches needs it, and adaptive verification is opt-in.</p>
+<p>The GB300 kernel list is worth reading too. The fused MegaMoE kernel (dispatch, ReLU squared grouped GEMMs, per-expert RMSNorm and combine over NVLink symmetric memory) took synthetic batch 32, 135K-context decode from 1,243 to 2,116 tokens/s, 1.70x (my arithmetic). Merging verify-graph operations removed 819 kernel launches per step. Standard SwiGLU MoE kernels cannot express this expert shape, so day-0 support needed new kernels, not flags.</p>
+<h2>6. Trainium3SR and the 2,200 tokens per second</h2>
+<p>On Amazon's own stack Ergo runs at over 400 output tokens/s on Trainium3. Amazon's new Trainium3SR pairs Trainium3 for prefill with an SRAM-based decode chip, and Ergo reaches 2,200 tokens/s on it, in limited preview. Amazon calls that "nearly 5x". 2,200 divided by 400 is 5.5, so the standard speed it compares against is probably closer to 440 (my arithmetic).</p>
+<p>Trainium architect Ron Diamant told <a href="https://www.nextplatform.com/compute/2026/12/02/aws-forges-its-own-sram-heavy-ai-compute-engine-for-decode/5313987" target="_blank" rel="noopener noreferrer">The Next Platform</a> that a system has 512 GB of SRAM and 41 PB/s of bandwidth. Per-chip numbers have not been published. The 626 GB MXFP4 checkpoint is 1.22x that SRAM (my arithmetic), so the decode weights either span more than one system, use a smaller format, or do not all live in SRAM. Amazon has not said which, and that is the question I would want answered before comparing this to GPU numbers.</p>
+<h2>My take</h2>
+<p>Ergo is a model designed around its serving costs: a fixed 48 MiB window cache, 32 KiB per token of long-range KV, and experts that quantize cleanly. The public numbers hold together when you redo the arithmetic, which is not always true of launch posts. The thing I would carry into capacity planning is the 72% figure. At low batch the unquantized attention, shared experts and FP32 LM head dominate weight traffic, so the NVFP4 follow-up and how far it goes beyond the routed experts matter more for single-stream latency than another expert kernel.</p>
+<p>On hardware, I would quote 4.88x and 1.73x for Vera Rubin over GB300, not 10x, and remember that the throughput axis includes cached tokens. For Trainium3SR I would wait for per-chip SRAM and a statement on where the weights live. Benchmarks are Amazon's own runs except where marked as public leaderboards, and the serving results are vendor-measured best configurations.</p>
+<h2>Sources</h2>
+<ul>
+<li>Amazon, <a href="https://www.aboutamazon.com/amazon-ergo" target="_blank" rel="noopener noreferrer">Introducing Amazon Ergo</a>, Dec 1, 2026</li>
+<li>Hugging Face, <a href="https://huggingface.co/Amazon-FMR/Ergo" target="_blank" rel="noopener noreferrer">Amazon-FMR/Ergo model card and config</a></li>
+<li>LMSYS blog, <a href="https://www.lmsys.org/blog/2026-12-01-amazon-ergo" target="_blank" rel="noopener noreferrer">SGLang and Miles Add Day-0 Support for Amazon Ergo</a>, Dec 1, 2026</li>
+<li>vLLM blog, <a href="https://blog.vllm.ai/blog/2026-12-01-amazon-ergo" target="_blank" rel="noopener noreferrer">Day 0 support for Amazon Ergo on vLLM</a>, Dec 1, 2026</li>
+<li>Amazon, <a href="https://www.aboutamazon.com/news/aws/aws-trainium3sr-ai-inference-chip" target="_blank" rel="noopener noreferrer">Trainium3SR, Trainium4, Graviton5, and Nitro v7 Explained</a>, Dec 1, 2026</li>
+<li>The Next Platform, <a href="https://www.nextplatform.com/compute/2026/12/02/aws-forges-its-own-sram-heavy-ai-compute-engine-for-decode/5313987" target="_blank" rel="noopener noreferrer">AWS Forges Its Own SRAM-Heavy AI Compute Engine For Decode</a>, Dec 2, 2026</li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/vllm-suffix-decoding-adaptive-verification.html" target="_blank" rel="noopener noreferrer">vLLM suffix decoding and adaptive verification</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
