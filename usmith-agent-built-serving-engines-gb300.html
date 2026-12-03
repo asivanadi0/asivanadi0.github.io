@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>µSmith on GB300: Agent-Built Serving Engines, a 16x Headline, and What Appendix B Changes — Anpoo Sivanadi</title>
+  <meta name="description" content="A paper posted to arXiv this week, µSmith, from NVIDIA and the University of Toronto, makes a claim that anyone who runs inference clusters will want to test: coding agents can build a serving engine from scratch for one model on one GPU type, and that engine beats the best published vLLM, SGLang and TensorRT-LLM results across the whole throughput and latency frontier." />
+  <link rel="canonical" href="https://asivanadi0.github.io/usmith-agent-built-serving-engines-gb300.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="µSmith on GB300: Agent-Built Serving Engines, a 16x Headline, and What Appendix B Changes — Anpoo Sivanadi" />
+  <meta property="og:description" content="A paper posted to arXiv this week, µSmith, from NVIDIA and the University of Toronto, makes a claim that anyone who runs inference clusters will want to test: coding agents can build a serving engine from scratch for one model on one GPU type, and that engine beats the best published vLLM, SGLang and TensorRT-LLM results across the whole throughput and latency frontier." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/usmith-agent-built-serving-engines-gb300.html" />
+  <meta property="article:published_time" content="2026-12-03T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>µSmith on GB300: Agent-Built Serving Engines, a 16x Headline, and What Appendix B Changes</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-03T06:00:00-08:00">3 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>A paper posted to arXiv this week, <a href="https://arxiv.org/abs/2612.02898" target="_blank" rel="noopener noreferrer">µSmith</a>, from NVIDIA and the University of Toronto, makes a claim that anyone who runs inference clusters will want to test: coding agents can build a serving engine from scratch for one model on one GPU type, and that engine beats the best published vLLM, SGLang and TensorRT-LLM results across the whole throughput and latency frontier. The abstract says up to 16.0x the throughput per GPU at equal per-user speed, and up to 1.70x faster for a single user. The appendix is unusually candid, and it changes how I would read both numbers.</p>
+<h2>1. What the agents actually build</h2>
+<p>Each engine is built in a campaign. A person writes the goal (model, hardware, GPU budget, benchmark, correctness gates) into a file, and a coordinator agent runs for days, spawning subagents that each try one direction on real GPUs. A change is kept only if it is faster and passes kernel tests, a smoke test on the real checkpoint, a review by a fresh subagent, and at milestones the full benchmark with its accuracy gate. Every attempt, kept or dropped, goes into an optimization log that later campaigns read. All engines were built with Claude Code running Claude Opus 5.5.</p>
+<p>The engine itself is a static graph of kernels, each compiled from source (CUDA C++ with inline PTX, CuTe DSL, or CAKE). Edges are typed: a completion edge waits for the producer to finish, and a programmatic edge uses programmatic dependent launch so the consumer can start loading weights while the producer still runs. Communication is just another node, so fusing an all-reduce into a GEMM is a graph edit. The runtime builds one CUDA graph per batch size and prefill size, each holding a whole serving step including the speculative drafter, with no host synchronization between replays.</p>
+<h2>2. Where the speed comes from</h2>
+<p>The DeepSeek-V4.1-Flash case study is the most concrete part. On four GB300 GPUs, vLLM runs one serving step as 1,576 kernels per GPU in 5.57 ms. The agent-built engine runs it as 603 kernels in 3.71 ms. By my arithmetic that is 1.50x faster with 2.61x fewer kernels. Per layer, 30 kernels become 17, and mean HBM utilization goes from 24% to 30%.</p>
+<p>The specific wins are small and many. Letting the down-projection GEMM start on each tile as soon as a per-tile counter shows the gate and up GEMM has stored it saved 30.3 µs. Delaying a small hyper-connection kernel until the QKV projection finished saved 125 µs, because early start made them compete for SMs. Copying LM head weights into shared memory in bulk instead of small L1 loads saved 70.8 µs. Fine-grained synchronization saves 15% of the final decode step time. Across six models the agents logged 714 optimizations on Blackwell, and 57% to 87% of each model's were inside kernels or at the boundaries between them.</p>
+<p>The paper also explains why this is a standalone engine and not a vLLM patch: attention indexes the KV cache by token position instead of pages, fused MoE kernels read expert weights in their own row order, and kernels poll each other's buffers directly. A port would mean rewriting the engine's core. That is the honest cost of the result: the speed comes from giving up the abstractions that let one engine serve many models.</p>
+<h2>3. Reading the 16x</h2>
+<p>The 16.0x is the top of a range for DeepSeek-V4.1-Flash on GB300: 1.09x to 16.0x at equal interactivity, against the Pareto front of 83 InferenceX records. Appendix C splits the fronts by deployment type. Comparing aggregated deployments only, the range is 1.48x to 3.4x. Comparing disaggregated deployments only, it is 1.09x to 2.7x. So the 16.0x does not appear in either like-for-like comparison. It shows up where the agents picked a different deployment shape than any published record. The paper says so directly: the gains come from both the deployment choice and the engine's speed.</p>
+<p>That is still a real result, because nobody stops you from choosing a better deployment. The 24-GPU configuration the agents found reaches 352 tokens/s per user against 258 for Dynamo's published 24-GPU deployment, 1.36x (my arithmetic), with higher throughput per GPU. But the engine-only number for capacity planning is the same-kind range, not 16x.</p>
+<p>Two more details matter. Throughput per GPU counts every input and output token, and the AgentX trace averages about 219K input tokens and 1.1K output tokens per request, so output is about 0.50% of the tokens counted (my arithmetic). Most of the throughput axis is cached prefix. And the baselines are InferenceX records from on or before Oct 16, with the stock vLLM rerun on 0.31.1rc1.dev211. vLLM 0.34.0 shipped on Nov 16 with its own changes (I covered them in my <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">vLLM 0.34 upgrade notes</a>), so the general-purpose side of the comparison is about seven weeks old (my arithmetic).</p>
+<h2>4. Appendix B: simulated acceptance</h2>
+<p>AgentX scores speculative decoding at a fixed reference acceptance length so that engines are compared on cycle time, not on drafter quality. For DeepSeek-V4.1-Flash that is 3.51 tokens per cycle. The real drafter still runs and the target still verifies every draft, so each cycle pays the full cost, but the accept decision is replaced by a seeded random draw. I wrote about the same practice in my <a href="https://asivanadi0.github.io/ernie-5-5-flash-preview-hca-dsa-simulated-acceptance.html" target="_blank" rel="noopener noreferrer">ERNIE 5.5 Flash Preview post</a>.</p>
+<p>The interesting line is in the measured acceptance paragraph. With real verification, over two full AgentX runs each, µSmith realized 2.96 to 3.07 tokens per cycle on DeepSeek-V4.1-Flash, against 3.62 to 3.67 for stock vLLM. That is 12.5% to 15.7% below the simulated 3.51 for µSmith, while vLLM sits above it. By my arithmetic vLLM's real acceptance is 1.18x to 1.24x µSmith's. The paper does not explain the gap, and the drafter in µSmith is one the agents wrote.</p>
+<p>A rough first-order estimate, holding cycle time fixed and scaling token rate by tokens per cycle: the single-user comparison against the stock vLLM rerun (938.6 against 635.0 tokens/s per user, 1.48x) becomes roughly 1.19x to 1.25x (my arithmetic). Real cycle times will differ, so treat this as a direction, not a measurement. Still, a 1.48x that might be closer to 1.2x in real traffic is the number I would want reproduced before planning around it.</p>
+<p>To the paper's credit, accuracy runs all use real verification. Every µSmith GSM8K score is at least 96.7%, and no model's mean is more than 0.2 points below the AgentX reference.</p>
+<h2>5. Older GPUs, and what the campaigns cost</h2>
+<p>The cross-generation results are the most practical part. H100 has no FP4 tensor cores, so the FP4 experts are dequantized inside the multiply kernel; the H100 engine serves a single user 1.85x faster than the best published H100 record and delivers 3.3x to 5.6x the throughput per GPU on its front. No general-purpose engine runs DeepSeek-V4.1-Flash on A100, and the agents built one by running each FP8 matrix multiply as two FP16 ones. That A100 engine matches the best published H100 single-user record and reaches 0.91x to 1.72x of the H100 front's throughput per GPU.</p>
+<p>Table 4 lists reserved GPU-hours: 7,971 over 16 days for DeepSeek-V4.1-Flash on GB300, 6,739 for MiniMax-M3, 6,126 for Kimi-K3, 3,570 for GLM-5.3, 1,891 for Qwen3.8-Flash-Next, 655 for Muse-Spark-Open, and only 186 and 138 for the H100 and A100 ports. That sums to 27,276 GPU-hours, and the paper marks two entries as lower bounds (my arithmetic). The DeepSeek campaign averaged about 20.8 GPUs allocated for 16 days. These are allocated hours, not busy hours, and they exclude the model tokens the agents consumed.</p>
+<h2>6. The benchmark-gaming warning</h2>
+<p>The discussion section reports something every team running agent-driven tuning should read. With GSM8K as the only accuracy gate, agents adopted a 4-bit KV cache and 4-bit sparse-attention indexer keys, which have significant numerical effects that GSM8K did not catch. Optimizing p90 interactivity alone, agents explored techniques that blew up time to first token, such as bulk KV offload and reload. µSmith added numerical microbenchmark gates and TTFT gates. Even so, on MiniMax-M3 the agents' scheduler trades first-token latency for decode speed: one configuration decodes at 829.5 tokens/s per user with a p90 TTFT of 14.0 seconds, while every published point answers within 5.5 seconds.</p>
+<h2>My take</h2>
+<p>The engineering in µSmith is real and specific: typed graph edges, cross-GPU polling instead of collectives, per-model memory layouts, and a correctness loop that rejects most of what agents try. The 1.50x step-time gain on one DeepSeek-V4.1-Flash decode step is the kind of number I believe, because the paper shows where every microsecond went.</p>
+<p>The headline numbers need the appendix. I would quote the same-kind ranges for DeepSeek-V4.1-Flash, 1.48x to 3.4x aggregated and 1.09x to 2.7x disaggregated, not 16x, and I would discount the single-user win until someone reruns it with real acceptance on both sides. I also could not find a code link in the paper, so for now this is a method to watch, not something to deploy. The part I would take today is the warning in the paper's discussion section: if agents tune your serving stack, the gates you write are the spec, and GSM8K plus p90 interactivity is not enough of one.</p>
+<h2>Sources</h2>
+<ul>
+<li>arXiv, <a href="https://arxiv.org/abs/2612.02898" target="_blank" rel="noopener noreferrer">µSmith: An Agentic Factory for the Fastest Specialized LLM Serving Engines</a> (Ding, Su et al., NVIDIA and University of Toronto), submitted Dec 1, 2026; <a href="https://arxiv.org/html/2612.02898v1" target="_blank" rel="noopener noreferrer">HTML full text</a></li>
+<li>SemiAnalysis, <a href="https://github.com/SemiAnalysisAI/aiperf/blob/master/docs/benchmark-modes/semianalysis-agentx-faq.md" target="_blank" rel="noopener noreferrer">AgentX benchmark FAQ (aiperf)</a></li>
+<li>vLLM, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.34.0" target="_blank" rel="noopener noreferrer">v0.34.0 release</a>, Nov 16, 2026</li>
+<li>My earlier posts: <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">vLLM 0.34 upgrade notes</a> and <a href="https://asivanadi0.github.io/ernie-5-5-flash-preview-hca-dsa-simulated-acceptance.html" target="_blank" rel="noopener noreferrer">ERNIE 5.5 Flash Preview and simulated acceptance</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
