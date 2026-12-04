@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lightning Context Parallel: Fusing NVLink Transfers into FlashAttention-4 on B200, and What the 1.39x Covers — Anpoo Sivanadi</title>
+  <meta name="description" content="A Roblox paper posted to arXiv on Dec 2, Lightning Context Parallel (LCP), takes a different route to context parallelism." />
+  <link rel="canonical" href="https://asivanadi0.github.io/lightning-context-parallel-fa4-nvlink-b200.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Lightning Context Parallel: Fusing NVLink Transfers into FlashAttention-4 on B200, and What the 1.39x Covers — Anpoo Sivanadi" />
+  <meta property="og:description" content="A Roblox paper posted to arXiv on Dec 2, Lightning Context Parallel (LCP), takes a different route to context parallelism." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/lightning-context-parallel-fa4-nvlink-b200.html" />
+  <meta property="article:published_time" content="2026-12-03T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Lightning Context Parallel: Fusing NVLink Transfers into FlashAttention-4 on B200, and What the 1.39x Covers</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-03T18:00:00-08:00">3 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>A Roblox paper posted to arXiv on Dec 2, <a href="https://arxiv.org/abs/2612.04363" target="_blank" rel="noopener noreferrer">Lightning Context Parallel</a> (LCP), takes a different route to context parallelism. Instead of calling collectives around an unmodified attention kernel, it puts the inter-GPU transfers inside the FlashAttention-4 kernel itself. The headline is a 1.39x geometric-mean kernel speedup on 8 B200 GPUs over the fastest of 13 open-source context-parallel libraries. I read the setup and the appendices, because the interesting parts are in the mechanism and in a few numbers the abstract does not carry.</p>
+<h2>1. The mechanism: use the warp FA4 leaves idle</h2>
+<p>FlashAttention-4 on Blackwell gives 15 of the 16 warps in a thread block fixed jobs: one loads Q, K and V through the Tensor Memory Accelerator, one issues the matrix multiplies, two warpgroups do softmax, one warpgroup corrects the running output, and one stores the result. Warp 15 has no work. LCP gives that warp a job: it copies Q, K or V blocks over NVLink into peer GPUs, in the layout the receiver's attention kernel expects, while the other warps attend to blocks as they arrive.</p>
+<p>Whenever a GPU computes attention for another GPU's tokens, the kernel also writes each finished output tile straight into that peer's memory, and partial outputs are merged inside the kernel using the log-sum-exp identity. That removes the second all-to-all, the layout copies and the kernel-boundary waits. The buffers live in PyTorch symmetric memory, so a store to a peer is an ordinary store instruction, and arrival is signaled with system-scope release and acquire flags.</p>
+<p>The same machinery implements Ulysses, K/V all-gather, pass-Q, and two hybrids that nest Ulysses inside pass-Q or all-gather groups. The best choice depends on the shape. Pass-Q and the Ulysses-with-pass-Q hybrid win most streaming shapes, the hybrid wins most chunked-prefill shapes, and fused Ulysses wins most causal-prefill shapes.</p>
+<h2>2. Why the data volume argument matters</h2>
+<p>The paper's motivation table is worth keeping. On 8 B200s with 40 heads, head dimension 128 and BF16, a bidirectional call over 32,760 tokens has FA4 attention alone at 2.28 ms. At the authors' measured peak SM-to-peer store rate of 570 GB/s, K/V all-gather needs 587 MB per GPU, which is 1.03 ms of link time, about 45% of the attention time (my arithmetic). Ulysses moves only 147 MB, 0.26 ms.</p>
+<p>The streaming case flips it. A new block of 3,600 queries attending to a 43,200-token cache has FA4 attention at 0.46 ms. K/V all-gather needs 774 MB and 1.36 ms, nearly three times the attention time (my arithmetic), while pass-Q moves 65 MB and needs 0.11 ms. So the right algorithm changes with the call, and a library that supports only one pattern leaves time on the table.</p>
+<p>Note that 570 GB/s is about 63% of the 900 GB/s unidirectional NVLink 5 figure the paper quotes for a B200 (my arithmetic). The table uses the measured rate, not the spec figure.</p>
+<h2>3. What the 35% to 3.6% claim says</h2>
+<p>On the 8-GPU bidirectional call with 40 heads and 32,760 tokens, the fastest existing library adds 35% over FA4 on one GPU's share of the work, and LCP adds 3.6%. Applied to the 2.28 ms attention time, that is about 3.08 ms against 2.36 ms, a 1.30x gap on this one shape (my arithmetic). It is the cleanest single comparison in the paper, and it is a good sanity check on the geomean: 1.25x on bidirectional attention at 8 GPUs, 1.58x streaming, 1.20x causal prefill and 1.50x chunked prefill, 1.39x across all of them.</p>
+<p>The geomean grows with scale: 1.12x at 2 GPUs, 1.23x at 4, 1.39x at 8. That matches the argument. Fewer tokens per GPU means less compute to hide the transfers behind, so a design that overlaps more of the communication gains more as you add GPUs.</p>
+<h2>4. Why SM stores beat copy engines here</h2>
+<p>The design choice I found most useful is the one the paper defends in Section 4.6 and measures in Appendix E. Copy engines free the SMs, and TensorRT-LLM's asynchronous Ulysses and fast-ulysses use them. But LCP moves 128-row single-head blocks of 32 KiB. The appendix measures a fixed cost of about 4.5 microseconds per copy on B200, flat up to 256 KiB. A 32 KiB copy therefore moves at about 7 GB/s, and copies need several megabytes to approach link speed: 16 MiB reaches 517 GB/s and 64 MiB reaches 614 GB/s.</p>
+<p>Streams do not help. With copies to three peers on three streams, a GPU sends about 600 GB/s in total, the same as one stream, and the per-copy cost does not overlap across streams. Signaling matters too: a 64 KiB transfer plus a flag takes 15.4 microseconds round trip with a copy engine and 7.1 microseconds with SM stores and system-scope flags, about 2.2x (my arithmetic).</p>
+<p>The authors also checked the obvious objection, that SM stores steal HBM bandwidth or compute from attention. On 4 GPUs FA4 takes 2.39 ms with or without peers copying to it at the same time. They built a copy-engine variant of LCP as the strongest alternative they could make. It beats the existing copy-engine libraries but stays 6.9% slower than LCP Ulysses on bidirectional attention and 9.1% slower on streaming.</p>
+<h2>5. End to end, and where the abstract and text disagree</h2>
+<p>The authors integrated LCP into diffusers, vLLM-Omni, SGLang and the FastFrames runtime and compared forward-pass latency against each framework's fastest native context-parallel mode. The abstract reports up to 15% on bidirectional video, 28% on streaming video, 35% on image diffusion and 4% to 17% on LLM prefill. The text of Section 5.2 says up to 43% on image diffusion. The paper does not reconcile the two, and Figure 5 is an image I could not read cell by cell, so I would treat 35% as the safe number until the authors say which is right.</p>
+<p>One more number from the same section: FastFrames replicates the full KV cache on every GPU, and LCP shards it, which cuts peak per-GPU memory on FastFrames-L by 41%. Appendix A says the per-GPU KV reduction can be up to 8x. For a real-time video model, memory headroom may matter as much as latency.</p>
+<h2>6. Caveats I would carry into any decision</h2>
+<ul>
+<li>All results come from one node of 8 B200 GPUs, driver 580.105.08, CUDA 13.0, FA4 4.0.0b32. The authors did not have a larger NVLink domain such as GB200 NVL72, so multi-node and multi-domain behavior is untested.</li>
+<li>SM clocks are locked to 1350 MHz for the main figures. The authors say relative speedups hold at default clocks and give unlocked results in Appendix A, where diffusion models run at 1965 MHz and long-context prefill throttles to 1500 to 1777 MHz under the 1000 W power cap. That throttling is worth knowing if you plan B200 capacity for long prefill.</li>
+<li>It is forward pass only, so inference, not training. The kernel builds on the FA4 Blackwell kernel and does not carry over to other GPU generations.</li>
+<li>Each baseline is the fastest configuration of each library on each shape, which is a fair test, but they are the authors' runs. The paper links a project page, and I have not reproduced anything.</li>
+<li>LLM prefill gains are the smallest, 4% to 17% in the abstract. The large wins are on video and image diffusion, where attention dominates and the tokens per frame are many.</li>
+</ul>
+<h2>My take</h2>
+<p>The part I would act on is the cost model, not the kernel. If you run context parallelism on a Blackwell node, the paper gives a clear reason to stop treating the exchange as a separate step: collectives around attention add 35% over FA4 alone on the bidirectional case, and fine-grained SM stores into a peer's symmetric memory avoid the 4.5 microsecond per-copy floor that makes copy engines poor at tens of kilobytes. I find the Appendix E numbers more convincing than the geomean, because they are simple to rerun on your own hardware.</p>
+<p>I would not read 1.39x as an end-to-end gain. It is a kernel-level geomean over shapes the authors chose, on a locked clock, on a single node. The end-to-end range of 4% to 17% on LLM prefill is the number that fits most clusters I know, and the video and image numbers apply only if you serve those models. I would also want the 35% against 43% question answered before quoting the image figure. If the code and project page turn into something installable, a reproduction on a GB200 domain would tell us whether the design survives beyond eight GPUs.</p>
+<h2>Sources</h2>
+<ul>
+<li>arXiv, <a href="https://arxiv.org/abs/2612.04363" target="_blank" rel="noopener noreferrer">Lightning Context Parallel</a> (Guande, He, Gu, Liu, Rockwell, Song, Huang, Roblox), Dec 2, 2026; <a href="https://arxiv.org/html/2612.04363v1" target="_blank" rel="noopener noreferrer">HTML full text</a></li>
+<li>Authors' <a href="https://a-r-r-o-w.github.io/lightning-context-parallel/" target="_blank" rel="noopener noreferrer">project page</a></li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/glm-5-3-pcp-dcp-long-context-h200.html" target="_blank" rel="noopener noreferrer">GLM-5.3 prefill and decode context parallelism on H200</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
