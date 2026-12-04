@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Qwen4-35B-A3B Serving Notes: 1M Tokens in 8 GiB of Cache, a 20B N-gram Table in Host Memory, and a 4 ms Decode Step — Anpoo Sivanadi</title>
+  <meta name="description" content="Qwen4-35B-A3B is the first open model of the Qwen4 series, and the vLLM and Hugging Face posts about it are both dated Dec 4." />
+  <link rel="canonical" href="https://asivanadi0.github.io/qwen4-35b-a3b-1m-context-host-ngram-table.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Qwen4-35B-A3B Serving Notes: 1M Tokens in 8 GiB of Cache, a 20B N-gram Table in Host Memory, and a 4 ms Decode Step — Anpoo Sivanadi" />
+  <meta property="og:description" content="Qwen4-35B-A3B is the first open model of the Qwen4 series, and the vLLM and Hugging Face posts about it are both dated Dec 4." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/qwen4-35b-a3b-1m-context-host-ngram-table.html" />
+  <meta property="article:published_time" content="2026-12-04T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Qwen4-35B-A3B Serving Notes: 1M Tokens in 8 GiB of Cache, a 20B N-gram Table in Host Memory, and a 4 ms Decode Step</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-04T06:00:00-08:00">4 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Qwen4-35B-A3B is the first open model of the Qwen4 series, and the <a href="https://blog.vllm.ai/blog/2026-12-04-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer">vLLM</a> and <a href="https://huggingface.co/blog/qwen4" target="_blank" rel="noopener noreferrer">Hugging Face</a> posts about it are both dated Dec 4. It is a multimodal MoE under Apache-2.0 with text, image and video input and a native context of 1,048,576 tokens. I will leave quality claims to others. What interested me is that the model is small in active parameters and large in places that are not the experts, and the day-0 engine notes show where that memory goes.</p>
+<h2>1. What is in the checkpoint</h2>
+<p>The <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B" target="_blank" rel="noopener noreferrer">model card</a> and <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json" target="_blank" rel="noopener noreferrer">config</a> agree on the shape. There are 40 layers in 10 blocks. Each block has three Gated DeltaNet layers and one Qwen Sparse Attention (QSA) layer, and every layer is followed by an MoE with 256 routed experts (top-8) plus one shared expert, each with an intermediate size of 512. The hidden size is 2,048.</p>
+<p>QSA works in two steps. An indexer with 4 query heads and 1 key head scores the context in blocks of 4 tokens. Each query then attends to the top 512 blocks, which is 2,048 tokens, plus the current partial block, using 16 query heads and 2 KV heads of dimension 256. Gated DeltaNet compresses everything into a fixed-size state, so only the 10 QSA layers keep a KV cache.</p>
+<p>At layer 2, a 20.5B parameter n-gram table is looked up with hashed bigrams and trigrams, and each token reads 16 rows. The residual is four streams wide, mixed by a rank-256 gate, and one MTP layer proposes 3 draft tokens per step.</p>
+<p>The parameter count depends on who you read. The card says 35B with 3B activated, plus 20B of n-gram embeddings and a 2B MTP module. The Hugging Face post says about 3.8B active and about 56B total, and the Hub lists 56.8B parameters in the safetensors. Neither source explains the 3B against 3.8B gap.</p>
+<h2>2. The cache math holds up</h2>
+<p>The vLLM post says one 1M-token context needs 8 GiB of NVFP4 cache, against 80 GiB if all 40 layers used BF16 full attention. I checked the 80 GiB. 40 layers, K and V, 2 KV heads of dimension 256, 2 bytes each, over 1,048,576 tokens gives exactly 80 GiB (my arithmetic).</p>
+<p>The 8 GiB is harder to reproduce exactly. The 10 QSA layers at BF16 would need 20 GiB. NVFP4 is 3.6x smaller than BF16 per the vLLM post, which brings that to about 5.6 GiB (my arithmetic). The rest is presumably FP8 indexer keys and per-sequence state; the post gives no breakdown. The Gated DeltaNet state is small either way: 30 layers, 32 value heads, a 128 by 128 state per head in FP32 is about 63 MB per sequence (my arithmetic, assuming that state layout from the config).</p>
+<p>The model is trained for an NVFP4 KV cache; it is not a serving-side quantization bolted on later. vLLM serves it on SM89, SM90, SM10x and SM12x with FlashInfer kernels.</p>
+<p>One limit follows from the design. Each QSA query reads at most 2,048 selected tokens plus a partial block, and the Gated DeltaNet state is fixed, so recall over a 1M window depends on how well the indexer picks blocks. I would test retrieval on my own documents before trusting the far end of the window.</p>
+<h2>3. Where the bytes live</h2>
+<p>The table is the biggest single item. vLLM lists the FP8 checkpoint as a 39.7 GB model plus a 20.5 GB n-gram table, and BF16 as 72.7 GB plus 41 GB. The <a href="https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B" target="_blank" rel="noopener noreferrer">SGLang cookbook</a> gives 106 GiB for BF16, 56 GiB for FP8 and 44 GiB for an NVFP4 checkpoint, all including the table. These agree once you convert units: 60.2 GB is 56.1 GiB and 113.7 GB is 105.9 GiB (my arithmetic).</p>
+<p>vLLM keeps the table in pinned host memory and gathers each token's rows over a side stream while the previous layer runs. SGLang offers the same placement and published a clean comparison. On one RTX PRO 6000 with the NVFP4 checkpoint, 8,192 input tokens and 1,024 output tokens at one request:</p>
+<ul>
+<li>Table on GPU: 204.17 tok/s end to end, 400.91 tok/s median decode, 46.89 GiB peak VRAM.</li>
+<li>Table in host RAM: 199.75 tok/s end to end, 381.53 tok/s median decode, 27.86 GiB peak VRAM.</li>
+</ul>
+<p>That is about 2.2% lower end to end and 4.8% lower median decode for 19.03 GiB less VRAM (my arithmetic), which is about the size of the FP8 table. A 32 GB RTX 5090 with the table in host RAM gave 248.74 tok/s end to end. SGLang notes the synthetic prompts often produced repetitive output, which flatters speculative decoding, so the relative cost of moving the table is the useful number here. I covered the same trade for <a href="https://asivanadi0.github.io/hy4-flash-220b-12b-active-engram-serving.html" target="_blank" rel="noopener noreferrer">Hy4 Flash and its Engram tables</a>.</p>
+<h2>4. At 3B active, the overhead is the model</h2>
+<p>The best part of the vLLM post covers a decode step too short for the math to dominate. On one B300 with the FP8 checkpoint, the main model verifies 4 positions and the MTP layer drafts 3 tokens in about 4 ms. vLLM reports 514 tok/s for one request on SPEED-Bench prompts, with a P50 TPOT of 1.91 ms and P50 TTFT of 46 ms, and 2.25 tokens accepted per step. At 514 tok/s and 2.25 tokens per step, a step takes about 4.4 ms (my arithmetic), which matches the "about 4 ms". At 4 concurrent requests it is 336 tok/s each, 2.81 ms TPOT and 62 ms TTFT, so about 1,344 tok/s in total, 2.6x the single request (my arithmetic).</p>
+<p>At that length, CPU work, launch gaps and sampling show up directly. vLLM made three changes:</p>
+<ul>
+<li>MTP draft steps 2 and 3 used to rebuild indexer metadata on the CPU between steps. vLLM now updates it in place on the GPU (PR #58449), so both steps replay as one CUDA graph.</li>
+<li>The top-k and top-p masking kernel launched one program per token, so a 4-position verify step used at most 4 of the B300's 148 SMs, under 3% (my arithmetic). The new kernel splits each token's vocabulary across programs and stays exact (PR #66792).</li>
+<li>Programmatic dependent launch overlaps chains of short kernels, so in the gated residual chain before an MoE three kernels are resident at once.</li>
+</ul>
+<p>Do not compare this acceptance with SGLang's 3.30 to 3.49 tokens per step above. That was on repetitive synthetic prompts; vLLM's 2.25 is on SPEED-Bench with the recommended sampling.</p>
+<h2>5. Bitwise RL on day 0, and what it costs</h2>
+<p>With batch invariance off, 97.8% of generated tokens (4,005 of 4,096) diverge between vLLM rollout and the trainer. With it on, the vLLM team and Inferact report 0 of 682,536 bit mismatches across 10 DAPO RL steps on 8 GB200s, with NVFP4 KV, FP8 indexer, MTP-3, prefix caching and CUDA graphs all still enabled. The <a href="https://github.com/Inferact/zero-mismatch-rl" target="_blank" rel="noopener noreferrer">code and recipes</a> are public.</p>
+<p>The throughput cost depends on the load. On one GB200 with BF16 weights:</p>
+<ul>
+<li>RL rollout, 512 in and 2,048 out at 32 concurrent: 6,821 against 6,322 tok/s, 92.7%.</li>
+<li>Same at 64 concurrent: 9,966 against 8,894 tok/s, 89.2%.</li>
+<li>Uncached 8K in and 1K out: 88.5% at one request, 79.4% at 32 concurrent.</li>
+</ul>
+<p>The cost grows with concurrency and prefill share. For RL rollout, about 7% to 11% for exact logprobs is a trade I would take; for prefill-heavy serving at 32 concurrent, about a fifth is not free. That matches what I saw in <a href="https://asivanadi0.github.io/detent-batch-invariant-serving-near-stock-speed.html" target="_blank" rel="noopener noreferrer">Detent</a>.</p>
+<h2>6. Caveats I would carry into any decision</h2>
+<ul>
+<li>Every number here comes from day-0 posts by the model or engine teams. I have not reproduced any of it.</li>
+<li>The B300 numbers use FP8 weights and one workload. AMD MI350X and MI355X support uses AITER and FlyDSL kernels, but no AMD throughput was published.</li>
+<li>The vLLM recipe page heads its default configuration as 8 B300s with tensor parallelism while the command it shows uses a tensor parallel size of 1. I would trust the command.</li>
+<li>SGLang's experimental 16 GB GPU recipe keeps 30 of 256 routed experts resident; validation on a physical 16 GB GPU is pending.</li>
+<li>The model quality chart is an image citing Artificial Analysis, the Mercor leaderboard and an internal Qwen benchmark.</li>
+</ul>
+<h2>My take</h2>
+<p>The architecture is the story. The cache is small because three of four layers keep a fixed state and the fourth is trained for NVFP4, and the largest single piece of the checkpoint, the 20.5 GB table, costs only a few percent when it lives in host memory. That is what lets a 1M window fit on one GPU, and I expect more models to copy it.</p>
+<p>If you serve small MoE models, read the B300 section. Once a step is around 4 ms, a sampling kernel on 4 of 148 SMs or a CPU round trip between draft steps is a real fraction of latency, and I would profile for those gaps before buying more GPU. On batch invariance, the 0 of 682,536 result is impressive, but the 79.4% row is the one I would test against my own traffic before turning it on for serving.</p>
+<h2>Sources</h2>
+<ul>
+<li>Hugging Face, <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B" target="_blank" rel="noopener noreferrer">Qwen4-35B-A3B model card</a> and <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/config.json" target="_blank" rel="noopener noreferrer">config.json</a></li>
+<li>vLLM blog, <a href="https://blog.vllm.ai/blog/2026-12-04-qwen4-35b-a3b" target="_blank" rel="noopener noreferrer">Qwen4-35B-A3B on vLLM: Day-0 Support</a> (vLLM Team and Inferact), Dec 4, 2026</li>
+<li>Hugging Face blog, <a href="https://huggingface.co/blog/qwen4" target="_blank" rel="noopener noreferrer">Welcome Qwen 4</a>, Dec 4, 2026</li>
+<li>SGLang, <a href="https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B" target="_blank" rel="noopener noreferrer">Qwen4-35B-A3B cookbook</a></li>
+<li>vLLM, <a href="https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B" target="_blank" rel="noopener noreferrer">Qwen4-35B-A3B recipe</a></li>
+<li>Inferact, <a href="https://github.com/Inferact/zero-mismatch-rl" target="_blank" rel="noopener noreferrer">zero-mismatch-rl</a></li>
+<li>My earlier posts: <a href="https://asivanadi0.github.io/hy4-flash-220b-12b-active-engram-serving.html" target="_blank" rel="noopener noreferrer">Hy4 Flash and Engram tables in host RAM</a> and <a href="https://asivanadi0.github.io/detent-batch-invariant-serving-near-stock-speed.html" target="_blank" rel="noopener noreferrer">Detent and batch-invariant serving</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
