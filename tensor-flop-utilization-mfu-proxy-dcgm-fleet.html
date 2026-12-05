@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tensor Flop Utilization: An MFU Proxy From Two DCGM Counters, and What Its 0.98 Correlation Covers — Anpoo Sivanadi</title>
+  <meta name="description" content="Most GPU dashboards report &quot;GPU utilization&quot;, which says a kernel was running, not that the Tensor Cores were busy." />
+  <link rel="canonical" href="https://asivanadi0.github.io/tensor-flop-utilization-mfu-proxy-dcgm-fleet.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Tensor Flop Utilization: An MFU Proxy From Two DCGM Counters, and What Its 0.98 Correlation Covers — Anpoo Sivanadi" />
+  <meta property="og:description" content="Most GPU dashboards report &quot;GPU utilization&quot;, which says a kernel was running, not that the Tensor Cores were busy." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/tensor-flop-utilization-mfu-proxy-dcgm-fleet.html" />
+  <meta property="article:published_time" content="2026-12-04T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Tensor Flop Utilization: An MFU Proxy From Two DCGM Counters, and What Its 0.98 Correlation Covers</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-04T18:00:00-08:00">4 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Most GPU dashboards report "GPU utilization", which says a kernel was running, not that the Tensor Cores were busy. Model FLOPs Utilization (MFU) answers the better question, but it needs a FLOPs-per-token formula for every model, and those formulas break whenever the architecture changes. On Dec 4, NVIDIA published <a href="https://developer.nvidia.com/blog/measure-gpu-compute-efficiency-at-scale-with-nvidia-tensor-flop-utilization/" target="_blank" rel="noopener noreferrer">Tensor Flop Utilization (TFU)</a>, a proxy for MFU computed from GPU telemetry alone. The method comes from the paper <a href="https://arxiv.org/abs/2605.20799" target="_blank" rel="noopener noreferrer">Instant GPU Efficiency Visibility at Fleet Scale</a> (arXiv 2605.20799, May 2026), which calls the same metric Overall FLOP Utilization (OFU); the post says TFU replaces that name.</p>
+<h2>1. Two counters and one constant</h2>
+<p>TFU multiplies tensor pipe activity (the fraction of cycles the Tensor Core pipe is busy) by the ratio of the current SM clock to a fixed reference clock, then averages over every GPU in the job and every sample. It needs no model config, token counter or precision accounting.</p>
+<p>The precision part is what makes it work for mixed-precision training. The same Tensor Core pipe issues BF16, FP8 and FP4 instructions, and achieved and peak FLOP/s scale by the same factor, so the ratio does not change with format. The authors validated this on a mixed-precision MoE hybrid Mamba-Transformer pretraining run on 6,144 GB200 GPUs. During debugging periods the run switched from NVFP4, FP8 and BF16 to BF16 only; throughput stayed roughly constant, MFU rose because its effective peak fell, and TFU rose with it. The two agreed within 1 percentage point on average in both modes.</p>
+<p>Both inputs come from DCGM Exporter, which collects them by default and ships with the GPU Operator on Kubernetes. The tensor field is DCGM_FI_PROF_TENSOR_UTIL_RATIO from DCGM Exporter 4.9.0 and DCGM_FI_PROF_PIPE_TENSOR_ACTIVE before that. The clock field also changes units at 4.9.0, from MHz to Hz. DCGM workload labels map GPUs to Kubernetes pods or Slurm jobs.</p>
+<h2>2. The reference clock is the part to get right</h2>
+<p>The clock term exists because tensor pipe activity counts cycles, not time. The post's example: an H100 at 1,500 MHz with 100% activity reaches only about 82% of peak, since 1,500 divided by 1,830 is 0.82.</p>
+<p>The reference clock is not the boost clock on every part. The paper explains that on H100 SXM, Tensor Core work in FP8, FP16, BF16 and TF32 tops out at 1,830 MHz while the SM boost clock is 1,980 MHz, and 132 SMs at 4,096 FLOPs per cycle at 1,830 MHz gives the published 989 TFLOP/s. If you divided by the 1,980 MHz boost clock instead, every H100 reading would come out about 7.6% low (my arithmetic). The post's example query also caps the clock ratio at 1, which matters on a part whose SM clock can exceed the reference.</p>
+<p>The post lists the reference clocks it used: 1,410 MHz for A100, 1,830 MHz for H100 and H200, 1,965 MHz for B200, 2,062 MHz for GB200 and 2,070 MHz for GB300. It also says these are the settings used for measurement, not official specifications, and that for GB200 no public document gives a separate Tensor Core clock.</p>
+<h2>3. How closely it tracks MFU</h2>
+<p>On synthetic matmuls the agreement is tight. The paper ran 500 random GEMM shapes per configuration on H100 and GB200. Raw TFU read 1 to 2 points above MFU, because padded tiles keep the pipe busy without doing useful work. Mean absolute error ranged from 0.64 points (GB200 FP8) to 3.46 points (H100 TF32). Correcting for tile padding with a profiler pass brought every configuration within 2 points for 95% to 100% of shapes.</p>
+<p>Production is looser. Across 608 Megatron-LM training jobs on H100 (8 to 5,888 GPUs, 26 users), the Pearson correlation was 0.53, with a mean absolute error of 6.2 points. The 0.78 in the abstract is the figure after excluding 82 jobs hit by two FLOPs bugs in the framework. That is about 13.5% of the jobs (my arithmetic). The paper also says 79.4% of jobs fell within 10% absolute error, and separately that 21.8% exceeded it before the exclusion. Those two do not add to 100, and the paper does not say why.</p>
+<p>The 0.98 in the post comes from the 6,144 GB200 run: 711 hours of training across 174 jobs, about 4.37M GPU-hours (my arithmetic, assuming all 6,144 GPUs for the full span). Point by point, the correlation was 0.718. Averaged per job, it rose to 0.977. TFU ranks jobs well; single samples are noisier.</p>
+<p>Agreement also improved with scale. Jobs on 768 GPUs or more stayed under 5 points of absolute error, while the 288-GPU group averaged 18.0, because of one of the bugs below.</p>
+<h2>4. What it caught</h2>
+<p>The case studies are the strongest argument, because each is a wrong number that looked right:</p>
+<ul>
+<li>A 16B DeepSeek-style MoE down-projected activations from 2,048 to 512 before expert routing, but Megatron-LM counted experts at the full 2,048. Reported MFU was 54.27% against 25.58% TFU. The corrected MFU was 18.45%.</li>
+<li>A hybrid model mixing attention, Mamba, dense MLP and MoE layers was counted as if every layer were attention plus dense MLP: 24.51% MFU against 15.56% TFU. After per-layer accounting, later runs at 1,536 GPUs reported 17.8% to 18.0% MFU against 18.5% to 18.7% TFU.</li>
+<li>An 8B world model on 256 GB200s reported 26% MFU and 34% TFU. The formula ignored the extra forward pass from full activation checkpointing (about 4F per step instead of 3F). Corrected MFU was 33%.</li>
+<li>A 256-GPU H100 robotics run had PyTorch's distributed debug mode left at its most detailed level, which added CPU-side Gloo validation collectives to every NCCL call. Removing it raised TFU 2.5x.</li>
+</ul>
+<p>The first two inflated MFU, which is the dangerous direction: a team would think a job was well tuned when it was not.</p>
+<h2>5. What the fleet looks like</h2>
+<p>NVIDIA measured TFU across seven job types totaling 54.8M GPU-hours, sampling about 450 to 790 jobs per type, weighted toward larger jobs. TFU data covered 55% to 93% of each type's GPU-hours. General LLM training averaged 17.2%, and the other types fell between 5.8% and 11.4%. 787 runs totaling 1.0M GPU-hours reached 30% or more, averaging 32.3%; that is about 1.8% of the measured GPU-hours (my arithmetic). The post says the best-tuned pretraining runs in a sample fleet reached about 35% to 40% or more.</p>
+<p>A training job below about 5% usually has a fixable problem, such as input stalls or FP32 matmuls on CUDA cores. Inference and RL run lower by nature, so compare against similar jobs. And if MFU is noticeably above TFU, suspect the FLOPs formula or the peak it divides by.</p>
+<h2>6. Where I would not trust it</h2>
+<ul>
+<li>It ignores non-matmul work. The post cites BERT training, where matmuls were 99.8% of FLOPs but only 61% of runtime. A job bound on softmax, normalization or communication shows up as low TFU with no hint of why.</li>
+<li>It counts wasted work. Padding and recomputation raise TFU. A change that recomputes less or moves to lower precision can make training faster while TFU stays flat or drops, so step time and tokens per second remain the real targets.</li>
+<li>The precision claim holds better for BF16 than for FP4. On GB200 at sizes of 4,096 and up, TFU-derived speedups over TF32 were 1.85x, 3.51x and 6.75x for BF16, FP8 and NVFP4, against measured 1.78x, 3.27x and 6.10x. That overstates NVFP4 by about 11% (my arithmetic).</li>
+<li>Sampling matters more than people expect. The tensor counter averages over windows of at most 30 seconds, so scrape intervals must be 30 seconds or less. The SM clock is an instantaneous sample, but the paper puts the 95% interval for clock noise under 0.22 points at 30-second intervals over a 50-minute window.</li>
+<li>Clocks move under power limits. TFU accounts for that, but it will not tell you whether a lower clock was a cap you set or a thermal event. I wrote about how <a href="https://asivanadi0.github.io/pacer-gpu-power-excursions-frequency-caps-mi300x.html" target="_blank" rel="noopener noreferrer">power excursions and frequency caps behave on MI300X</a>, and the same care applies here.</li>
+</ul>
+<h2>My take</h2>
+<p>This is one of the more useful fleet metrics I have seen published, mostly because it is cheap. Two fields that DCGM Exporter already collects, one constant per GPU model, and a per-job average give a number that is precision-agnostic and does not depend on anyone's FLOPs formula. The case studies show it catching three FLOPs miscounts and one debug-mode regression.</p>
+<p>I would not read the headline correlation as "TFU equals MFU". On real Megatron-LM jobs the overall correlation was 0.53, and 0.78 only after removing the jobs where MFU itself was wrong. That is still the right outcome for a monitoring metric: when the two disagree, MFU was usually the one that was wrong. If I ran a training fleet, I would add TFU per job next to step time, alert on jobs under about 5%, and flag any job where reported MFU is above TFU. Together with the <a href="https://asivanadi0.github.io/meta-prometheus-nvl72-reliability.html" target="_blank" rel="noopener noreferrer">reliability numbers Meta published for NVL72</a>, it covers both questions an operator needs answered: whether the GPUs are up, and whether they are doing work.</p>
+<h2>Sources</h2>
+<ul>
+<li>NVIDIA Technical Blog, <a href="https://developer.nvidia.com/blog/measure-gpu-compute-efficiency-at-scale-with-nvidia-tensor-flop-utilization/" target="_blank" rel="noopener noreferrer">Measure GPU Compute Efficiency at Scale with NVIDIA Tensor Flop Utilization</a> (Connor Pedersen, Matt Nightingale, Collin Neale, Dong Ahn, Michel Migdal), Dec 4, 2026</li>
+<li>Pedersen et al., <a href="https://arxiv.org/abs/2605.20799" target="_blank" rel="noopener noreferrer">Instant GPU Efficiency Visibility at Fleet Scale</a>, arXiv 2605.20799, May 2026 (<a href="https://arxiv.org/html/2605.20799" target="_blank" rel="noopener noreferrer">HTML full text</a>)</li>
+<li>NVIDIA, <a href="https://docs.nvidia.com/datacenter/dcgm/latest/installation/install-dcgm-exporter.html#add-workload-labels" target="_blank" rel="noopener noreferrer">DCGM Exporter workload labels</a></li>
+<li>Chowdhery et al., <a href="https://arxiv.org/abs/2204.02311" target="_blank" rel="noopener noreferrer">PaLM</a> (definition of MFU and HFU)</li>
+<li>Ivanov et al., <a href="https://arxiv.org/abs/2007.00072" target="_blank" rel="noopener noreferrer">Data Movement Is All You Need</a> (BERT matmul FLOPs and runtime split)</li>
+<li>My earlier posts: <a href="https://asivanadi0.github.io/pacer-gpu-power-excursions-frequency-caps-mi300x.html" target="_blank" rel="noopener noreferrer">PACER and GPU power excursions on MI300X</a> and <a href="https://asivanadi0.github.io/meta-prometheus-nvl72-reliability.html" target="_blank" rel="noopener noreferrer">Meta's Prometheus numbers for NVL72 operators</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
