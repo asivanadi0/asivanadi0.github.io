@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SGLang 1.0 Upgrade Notes: What Now Fails at Startup, and What the 59% Covers — Anpoo Sivanadi</title>
+  <meta name="description" content="SGLang v1.0.0 was published at 22:25 UTC on December 4, 2026, which was 2:25 PM PT." />
+  <link rel="canonical" href="https://asivanadi0.github.io/sglang-1-0-upgrade-notes-startup-errors.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="SGLang 1.0 Upgrade Notes: What Now Fails at Startup, and What the 59% Covers — Anpoo Sivanadi" />
+  <meta property="og:description" content="SGLang v1.0.0 was published at 22:25 UTC on December 4, 2026, which was 2:25 PM PT." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/sglang-1-0-upgrade-notes-startup-errors.html" />
+  <meta property="article:published_time" content="2026-12-05T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>SGLang 1.0 Upgrade Notes: What Now Fails at Startup, and What the 59% Covers</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-05T06:00:00-08:00">5 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>SGLang <a href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">v1.0.0</a> was published at 22:25 UTC on December 4, 2026, which was 2:25 PM PT. LMSYS followed with <a href="https://lmsys.org/blog/2026-12-04-sglang-v1/" target="_blank" rel="noopener noreferrer">Announcing SGLang v1.0</a> about an hour later. The release counts 1,835 PRs from 418 contributors, and the announcement says it "does not center on a single new feature." It is a stability release that trades the pace of the v0.5 series for rules about what can change between versions.</p>
+<p>In v0.5, a bad setting usually started fine and did something other than what you asked. In v1.0, many of those cases stop the server. That is the better failure, but the first rollout of a v1.0 image is where you find out how many launch configs relied on being quietly corrected.</p>
+<h2>1. The new rules, and what they leave out</h2>
+<p>The release states three rules for the 1.x line. A silent override is a bug: if SGLang cannot honor a setting you passed explicitly, it should reject it. A documented flag, environment variable, HTTP route or Engine API will not be removed or renamed unless an earlier 1.x release deprecated it with a warning. New features can ship as experimental, and they need test coverage before they leave that state.</p>
+<p>Two limits matter. The written compatibility policy does not exist yet. It is the first item under the announcement's What's next, and the <a href="https://github.com/sgl-project/sglang/issues/50045" target="_blank" rel="noopener noreferrer">release tracker</a> says it will list which interfaces are stable and how long a deprecated one keeps working. And experimental features are explicitly outside the deprecation promise. That covers the Rust frontend server, which is off by default, and the unified memory pool for hybrid Mamba, GDN and sliding-window models. I would not build on either until the policy is published.</p>
+<p>The first rule is the one I care about most. The <a href="https://asivanadi0.github.io/sglang-pd-kv-cache-exposure.html" target="_blank" rel="noopener noreferrer">SGLang and Cloudflare KV cache disclosure</a> in October came from a request the engine had rejected but still treated as live: a different bug from the same family, where the engine kept going when it should have stopped.</p>
+<h2>2. What now stops the server</h2>
+<ul>
+<li><strong>Removed options.</strong> Flags, choice values and environment variable names deprecated during v0.5 are gone (<a href="https://github.com/sgl-project/sglang/pull/51074" target="_blank" rel="noopener noreferrer">#51074</a>). Using one stops startup with an error that names the replacement, or says the option had no effect. The changes most likely to hit an existing deployment: <code>--disable-cuda-graph</code> is split into separate decode and prefill flags; the old <code>--dp-size</code> plus <code>--enable-dp-attention</code> spelling must become <code>--attn-dp-size</code>, the rename I covered in my <a href="https://asivanadi0.github.io/sglang-0-5-22-upgrade-notes.html" target="_blank" rel="noopener noreferrer">SGLang 0.5.22 upgrade notes</a>, where it only printed a warning; the attention backend names <code>nsa</code>, <code>compressed</code> and <code>tokenspeed_mla</code> are now <code>dsa</code>, <code>dsv4</code> and <code>cutedsl_mla</code>; and the tool-call parser names <code>qwen25</code> and <code>glm45</code> are now <code>qwen</code> and <code>glm</code>. The old names of 19 renamed environment variables also stop startup.</li>
+<li><strong>Invalid environment values.</strong> A malformed value used to log a warning and fall back to the default (<a href="https://github.com/sgl-project/sglang/pull/50546" target="_blank" rel="noopener noreferrer">#50546</a>). Now every set variable is parsed at startup, and "maybe" for a boolean or "4.0" for an integer is rejected. An empty value on a boolean, integer, float or JSON variable now reads as unset. About 40 variables that only restated the GPU architecture were deleted.</li>
+<li><strong>Speculative decoding step counts.</strong> With DFLASH or DSpark, an explicit <code>--speculative-num-steps</code> other than 1 used to be replaced with 1 and a warning. It is now an error (<a href="https://github.com/sgl-project/sglang/pull/50299" target="_blank" rel="noopener noreferrer">#50299</a>). The LMSYS post first said "above 1" and was corrected that evening to "other than 1", matching the PR, which also rejects 0.</li>
+</ul>
+<h2>3. Admin routes need their own key</h2>
+<p>This change breaks automation rather than launch scripts. Weight updates, LoRA load and unload, profiling, pause and continue generation, PD role switching, elastic EP scaling, HiCache storage-backend controls and similar routes now return 403 unless the server was started with <code>--admin-api-key</code>, and they accept only that key (<a href="https://github.com/sgl-project/sglang/pull/49896" target="_blank" rel="noopener noreferrer">#49896</a>). <code>--api-key</code> alone no longer grants access. Cache flush and request abort are unchanged.</p>
+<p>An environment variable can carry the admin key so it stays out of the process argument list, and the release notes say credentials now stay out of logs and server info. The bundled profiler and benchmark scripts send the key. Your own RL weight-sync loop or LoRA hot-loader will not, until you add it.</p>
+<h2>4. Changes that will not fail loudly</h2>
+<p>Nothing errors here, so these need tests:</p>
+<ul>
+<li><strong>Hybrid Mamba prefix caching.</strong> The new default checkpoints Mamba state only at fork points and request ends, instead of every prefill chunk (<a href="https://github.com/sgl-project/sglang/pull/49886" target="_blank" rel="noopener noreferrer">#49886</a>). On Qwen3.8-27B it cut host write bytes from 66.7 GB to 33.4 GB, and continuation hits stayed at 0.993. The cost: a request that forks from the middle of an earlier prompt loses that prefix. In the PR's late-fork probe, the hit rate went from 1.0 to 0.0 on Qwen3.8-27B, Kimi-K3 and Kimi-K3.1. If your traffic branches mid-conversation, <code>--hybrid-cache-checkpoints-level 3</code> restores the old behavior.</li>
+<li><strong>API responses.</strong> <code>usage.completion_tokens_details</code> is always present, with zero reasoning tokens when the model did not think; it used to be null. A per-request sampling seed now applies without deterministic inference enabled.</li>
+<li><strong>Decode CUDA graphs on 35 to 60 GiB GPUs.</strong> The default batch ceiling rises to 128 when tensor parallelism is below 4 (<a href="https://github.com/sgl-project/sglang/pull/46132" target="_blank" rel="noopener noreferrer">#46132</a>). On an L40S, Qwen3-0.6B gained 119% at concurrency 48 and Qwen3-8B about 2%, at a cost of 1.0% of KV tokens on the 8B.</li>
+<li><strong>AMD defaults.</strong> The AITER CK blockscale GEMM is now the default FP8 GEMM on MI300-series GPUs. On MI325X, Qwen3-235B-A22B FP8 at TP 4 went from 133 to 289 output tok/s at concurrency 4, about 2.17x (my arithmetic). The ROCm image also no longer enables INT8 quick-reduce quantization by default, so all-reduce numbers can move after the upgrade.</li>
+<li><strong>Packaging.</strong> FA3 and FlashMLA ship as separate wheels, FA3 for Linux x86_64 only, and flash-attn-4 is no longer installed by default.</li>
+<li><strong>Removed outright.</strong> The sgl-model-gateway is gone. sgl-router 0.1.0 replaces it but lacks TLS termination and rate limiting, so something in front of it has to provide them. PD multiplexing and the <code>triton_kernel</code> MoE runner are also removed.</li>
+</ul>
+<h2>5. The performance numbers, with their fine print</h2>
+<p><strong>"Up to 59% more throughput per GPU" for DeepSeek-V4.1-Flash PD on GB300.</strong> The PR (<a href="https://github.com/sgl-project/sglang/pull/46812" target="_blank" rel="noopener noreferrer">#46812</a>) went from 347,197 to 551,223 tok/s per GPU, which is 58.8% (my arithmetic). But the PR says plainly that this "is not a speedup of healthy serving." The setup was 9 DEP2 prefill workers, one DEP16 decode worker and 7,480 concurrent agentic sessions. Decode was full, requests waited in the prefill bootstrap queue, and their cached prefixes aged out. Prompt tokens served from the external tier went from 74% to 22%, and p90 TTFT fell from 147 s to 59.8 s. With 10 prefill workers, the healthy configuration, throughput was 2.5% lower, within noise per the authors. Each arm was a single run. This fix prevents a collapse; it does not speed up a healthy cluster.</p>
+<p><strong>"Up to 49% faster first tokens."</strong> This comes from sending DeepSeek-V4.1-Flash prompt encoding through the fastokens tokenizer backend, which its recipe had bypassed (<a href="https://github.com/sgl-project/sglang/pull/48928" target="_blank" rel="noopener noreferrer">#48928</a>). On 4x B300, mean TTFT fell 36% to 49% from concurrency 4 to 64, for example 250.88 ms to 132.11 ms at concurrency 4. Output throughput stayed within 1%.</p>
+<p><strong>Gemma-4 FP8 KV on H200</strong> is opt-in: the KV pool doubled from 405,504 to 811,072 tokens, with up to 25% more output throughput (<a href="https://github.com/sgl-project/sglang/pull/46965" target="_blank" rel="noopener noreferrer">#46965</a>).</p>
+<p><strong>Multi-LoRA with pipeline parallelism</strong> went from 44.3 to 250.2 output tok/s on Llama-3.1-70B across 2x H200. That is 5.65x (my arithmetic); the release rounds it to 5.6x.</p>
+<p><strong>Paged Experts from disk</strong> now serves DeepSeek-V4-Flash, a 167 GB checkpoint, at 13.8 to 14.1 tok/s decode on one 16 GB RTX 5070 Ti with 62 GB of RAM (<a href="https://github.com/sgl-project/sglang/pull/49195" target="_blank" rel="noopener noreferrer">#49195</a>). TTFT is 8.5 s, and the PR explains why: a 1.5k-token prefill touches nearly every expert and reads about 93 GB from NVMe. It is a real result, but a single-user desktop setup, not a serving one.</p>
+<h2>My upgrade order</h2>
+<ol>
+<li>Start the v1.0 image in staging against every launch config you run, and fix each startup error.</li>
+<li>Validate every SGLang environment variable you set, including empty ones.</li>
+<li>Add <code>--admin-api-key</code> and send it from every tool that hits weight, LoRA, profiling or pause routes.</li>
+<li>Replace the gateway with sgl-router and put TLS and rate limiting in front of it.</li>
+<li>If you serve hybrid Mamba models with branching traffic, compare hit rates at checkpoint levels 2 and 3.</li>
+<li>Check client parsers for the reasoning-token field, and rerun AMD all-reduce benchmarks.</li>
+</ol>
+<h2>My take</h2>
+<p>This is the most useful SGLang release in a while, and almost none of that comes from speed. Turning silent corrections into startup errors removes a whole class of "it started, but not the way I configured it" incidents, and the admin-key split closes a real gap on shared clusters.</p>
+<p>I would discount the headline numbers. The 59% is a collapse fix measured in single runs, the TTFT gain is a tokenizer path, and the disk-tier Paged Experts result is a desktop demo. All three are honest in their PRs and oversold in a one-line summary. What I am waiting for is the written compatibility policy. Until it exists, "1.0" is good intentions plus a long list of breaking changes, so I would pin the exact version in every image.</p>
+<h2>Sources</h2>
+<ul>
+<li><a href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">SGLang v1.0.0 release notes</a>, Dec 4, 2026</li>
+<li>LMSYS, <a href="https://lmsys.org/blog/2026-12-04-sglang-v1/" target="_blank" rel="noopener noreferrer">Announcing SGLang v1.0</a>, SGLang Team, Dec 4, 2026</li>
+<li><a href="https://github.com/sgl-project/sglang/issues/50045" target="_blank" rel="noopener noreferrer">SGLang 1.0 release tracker, issue #50045</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/51074" target="_blank" rel="noopener noreferrer">PR #51074: remove deprecated flags, choice values and environment variables</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/50546" target="_blank" rel="noopener noreferrer">PR #50546: reject invalid environment variable values</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/50299" target="_blank" rel="noopener noreferrer">PR #50299: reject unsupported DFLASH and DSpark step counts</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/49896" target="_blank" rel="noopener noreferrer">PR #49896: require an admin key for admin endpoints</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/49886" target="_blank" rel="noopener noreferrer">PR #49886: hybrid Mamba checkpoints at fork points and request ends</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/46132" target="_blank" rel="noopener noreferrer">PR #46132: decode graph ceiling for 35 to 60 GiB GPUs</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/43815" target="_blank" rel="noopener noreferrer">PR #43815: AITER CK blockscale GEMM default on MI300-series</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/46812" target="_blank" rel="noopener noreferrer">PR #46812: PD prefill bootstrap-queue prefix refresh</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/48928" target="_blank" rel="noopener noreferrer">PR #48928: segmented tokenizer path for DeepSeek-V4.1-Flash</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/46965" target="_blank" rel="noopener noreferrer">PR #46965: FP8 KV cache for Gemma-4 on H200</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/45951" target="_blank" rel="noopener noreferrer">PR #45951: multi-LoRA under pipeline parallelism</a></li>
+<li><a href="https://github.com/sgl-project/sglang/pull/49195" target="_blank" rel="noopener noreferrer">PR #49195: Paged Experts disk tier</a></li>
+<li>My earlier posts: <a href="https://asivanadi0.github.io/sglang-0-5-22-upgrade-notes.html" target="_blank" rel="noopener noreferrer">SGLang 0.5.22 Upgrade Notes</a> and <a href="https://asivanadi0.github.io/sglang-pd-kv-cache-exposure.html" target="_blank" rel="noopener noreferrer">the SGLang and Cloudflare KV cache disclosure</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
