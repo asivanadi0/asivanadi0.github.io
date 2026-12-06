@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Octave KV on AMD: What a 3-bit KV Cache Buys, and Where fp8 Still Wins — Anpoo Sivanadi</title>
+  <meta name="description" content="Long-context serving runs out of KV cache memory before it runs out of compute." />
+  <link rel="canonical" href="https://asivanadi0.github.io/octave-kv-3-bit-kv-cache-rdna3-mi300x.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Octave KV on AMD: What a 3-bit KV Cache Buys, and Where fp8 Still Wins — Anpoo Sivanadi" />
+  <meta property="og:description" content="Long-context serving runs out of KV cache memory before it runs out of compute." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/octave-kv-3-bit-kv-cache-rdna3-mi300x.html" />
+  <meta property="article:published_time" content="2026-12-05T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Octave KV on AMD: What a 3-bit KV Cache Buys, and Where fp8 Still Wins</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-05T18:00:00-08:00">5 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Long-context serving runs out of KV cache memory before it runs out of compute. On AMD, the options below 8 bits have been thin: TurboQuant on portable Triton kernels, UltraQuant for gfx950 only, and the CUDA-first KVarN. <a href="https://rocm.blogs.amd.com/software-tools-optimization/octave-kv/README.html" target="_blank" rel="noopener noreferrer">Octave KV</a>, published on the ROCm blog on December 4, 2026 by Miguel Ángel Hidalgo Mora and Doug Lehr, adds a native 3-bit KV cache with hand-written HIP kernels for RDNA3 (RX 7900 XTX, gfx1100) and CDNA3 (MI300X, gfx942). It shipped in vLLM as the <code>ROCM_OCTAVE</code> attention backend through <a href="https://github.com/vllm-project/vllm/pull/59774" target="_blank" rel="noopener noreferrer">PR #59774</a>, with the design in <a href="https://github.com/vllm-project/vllm/issues/59773" target="_blank" rel="noopener noreferrer">RFC #59773</a>.</p>
+<p>The authors' team at INCloud Solutions has run it in production since October 2 on an in-house coding assistant, on three servers with four RX 7900 XTX each. The headline numbers are good, but the fine print decides whether it fits your fleet.</p>
+<h2>1. The format, briefly</h2>
+<p>Octave KV keeps TurboQuant's core idea: flip each vector's signs at random, apply a Walsh-Hadamard transform so the coordinates look roughly Gaussian, then map each coordinate to an 8-level Lloyd-Max codebook for N(0, 1). One fixed codebook fits every model, so there is no calibration and no per-model table. Eight levels is one octave, hence the name.</p>
+<p>Three changes on top of TurboQuant matter:</p>
+<ul>
+<li><strong>V is rotated and quantized like K</strong>, instead of with uniform min-max levels. The V scale folds into the softmax probabilities, so the PV product runs on fp16 matrix instructions straight from the codes.</li>
+<li><strong>The scale preserves the dot product with the original vector.</strong> The authors started with a least-squares scale, which shrinks every vector by about 3% and flattens the softmax. Over 380k tokens that left next-token NLL 2 to 3 times higher.</li>
+<li><strong>The RoPE dims get an extra bit.</strong> In the Qwen3-Next and Qwen3.5 / 3.6 / 3.8 family, only 64 of the 256 head dims carry rotary embeddings. The blocked formats store those 64 dims at 4 bits and the rest at 3.</li>
+</ul>
+<p>That gives three cache formats at head size 256. <code>octave_k3v3_compact</code> is 196 bytes per token per KV head (3.06 bits per value), <code>octave_k3v3</code> is 216 bytes and <code>octave_k3v4</code> is 248. An fp16 slot is 1,024 bytes, so the compact format is 5.2x smaller.</p>
+<p>On the kernel side, one <code>v_perm_b32</code> instruction turns four packed codes into four int8 codebook values, which feed WMMA on Radeon and MFMA on Instinct directly. The cache stays packed until it reaches registers.</p>
+<h2>2. Capacity: the byte ratio is not the token ratio</h2>
+<p>On four RX 7900 XTX with 8 GB of KV cache per GPU, serving Qwen3.8-27B at W4A16 with tensor parallel 4:</p>
+<ul>
+<li>fp16: 445,825 tokens</li>
+<li><code>octave_k3v3</code>: 1,897,520 tokens</li>
+<li><code>octave_k3v3_compact</code>: 2,068,468 tokens, the 4.6x headline</li>
+<li><code>turboquant_3bit_nc</code>: 2,053,571 tokens at 198 bytes</li>
+</ul>
+<p>The compact format is 5.2x smaller per slot, but capacity grows 4.64x (my arithmetic). The post explains why: the model's Gated DeltaNet layers keep a recurrent state of fixed size per request, and that state does not shrink with the cache format. On any hybrid model, expect the token gain to land below the byte ratio.</p>
+<p>On one MI300X, <code>octave_k3v3</code> holds 7,014,973 tokens against 3,597,048 for AITER's fp8 cache, which is 1.95x (my arithmetic). The compact format holds 7,446,005, or 2.07x (my arithmetic). The post translates that to 53 against 27 concurrent 128k requests.</p>
+<h2>3. Quality: GSM8K cannot tell, NLL can</h2>
+<p>On RDNA3, GSM8K scores are 91.8 for fp16, 92.4 for <code>octave_k3v3</code>, 91.8 for the compact format and 89.8 for <code>turboquant_k3v4_nc</code>. The authors put run-to-run noise at about 1.2 points either way, so the honest reading is that Octave KV sits at fp16 level on this benchmark, not above it. They say as much: GSM8K "cannot tell Octave KV from fp16."</p>
+<p>The separation shows up in next-token NLL over a single 380k-token document. Compared with fp16, the compact format adds 0.00150 nats and <code>turboquant_3bit_nc</code> adds 0.00368, a 2.5x difference at nearly the same size. <code>octave_k3v4</code> adds 0.00086. The post says the blocked formats stay flat as context grows while TurboQuant's error grows. That is one document, so I read it as a strong signal, not a settled result.</p>
+<p>On MI300X, every row, fp16 included, retrieved 28 of 28 needles in the NIAH test, and GSM8K ran with MTP enabled, scoring 97.0 to 98.0.</p>
+<h2>4. Speed: read the baselines carefully</h2>
+<p>Per layer at 380k tokens of context on one TP4 shard of RDNA3:</p>
+<ul>
+<li>Single-token decode: 2,370 microseconds for fp16, 2,565 for TurboQuant, 563 for the compact format. The 4.6x is against TurboQuant; against fp16 it is 4.21x (my arithmetic).</li>
+<li>MTP verification of 4 tokens: 48.8 ms for fp16, 6.65 ms for TurboQuant, 0.58 ms for the compact format. That is the 11x claim against TurboQuant. Query tokens from one request share every K/V tile they read, so verifying four costs about as much as decoding one.</li>
+<li>A 2,048-token prefill chunk: 125.6 ms, 86.6 ms and 60.8 ms.</li>
+</ul>
+<p>The fp16 baseline is vLLM's <code>TRITON_ATTN</code> backend, which splits KV only for single-token decode; the post notes its multi-token path is not optimized for long context. That is why end-to-end decode with MTP at 380k shows 152 tok/s for Octave KV against 2.7 tok/s for fp16. That gap measures an unoptimized fp16 path as much as Octave KV.</p>
+<p>Time to first token is the more sobering number. At 100k tokens with a cold prefix, every backend lands within 8% of the others, because the model's GEMMs and the all-reduce dominate. At 380k, Octave KV takes 297 s, fp16 371 s and TurboQuant 621 s. Octave KV is 20% faster than fp16 there (my arithmetic), but that is still five minutes before the first token on this box.</p>
+<p>The production result: going from 128k to 512k tokens of context takes decode from 153 to 127 tok/s, a 17% drop (my arithmetic), and a box that held one long request now serves about four at 512k.</p>
+<h2>5. Where AITER fp8 is still ahead</h2>
+<p>The MI300X table is where I would look before choosing a format:</p>
+<ul>
+<li>Single-user TPOT is a wash: 15 / 18 / 16 ms at 8k / 32k / 100k for <code>octave_k3v3</code>, against 15 / 17 / 16 ms for AITER fp8.</li>
+<li>Per layer, Octave KV decode is faster from 32k on, 65 against 103 microseconds at 128k.</li>
+<li>With 16 concurrent users at 8k, AITER fp8 does 235 tok/s against 221, about 6% more (my arithmetic).</li>
+<li>TTFT at 100k is 18.6 s for AITER fp8 against 20.2 s, about 8.6% better (my arithmetic).</li>
+</ul>
+<p>The authors attribute both gaps to their prefill over a cached prefix and plan to fix it next. On MI300X today, the choice is twice the context per GPU against lower batched throughput and slower first tokens. For long agent sessions that is usually the right trade. For short-prompt, high-concurrency chat, I would stay on fp8.</p>
+<h2>6. How narrow it is</h2>
+<p>This is the fine print that matters most:</p>
+<ul>
+<li><strong>Two architectures.</strong> gfx1100 and gfx942 only. There is no Triton fallback, and on any other GPU the backend refuses to start and names the missing kernel. MI355X (gfx950) and RDNA4 are listed as next. I like that choice: no silent slow path.</li>
+<li><strong>One model family.</strong> Head size 256 with 64 rotary dims, which means Qwen3-Next and Qwen3.5 / 3.6 / 3.8. Models with full RoPE or other head sizes are rejected at startup. Head size 128 is the next step, and until then most Llama-shaped models are out.</li>
+<li><strong>GQA limit.</strong> Up to 8 query heads per KV head on each GPU.</li>
+<li><strong>CI coverage.</strong> The PR says vLLM's AMD CI runs the kernel tests on MI300 runners, but gfx1100 is not in CI and was validated locally. The RDNA3 path with the most production hours has the least automated coverage upstream.</li>
+<li><strong>Internal checkpoint.</strong> Every table came from an internal W4A16 checkpoint. The post points to a public checkpoint with the same scheme and says KV token counts will differ slightly; with it, vLLM reported 7,114,588 tokens on MI300X.</li>
+</ul>
+<p>The test discipline is better than usual: every kernel is checked against a PyTorch reference, and the authors broke kernels on purpose to confirm the tests fail.</p>
+<p>This is a different problem from my <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">BitDecoding-FP4 post</a>, where Blackwell's matrix units take FP4 operands natively. RDNA3 and CDNA3 have no such format.</p>
+<h2>My take</h2>
+<p>Octave KV is a solid piece of systems work, and the most useful thing about it is how explicit it is about scope. The capacity win is a byte ratio and holds on every card it supports: about 2x over fp8 on MI300X and 4.6x over fp16 on a 24 GB Radeon. The quality claim holds up on NLL, not GSM8K, and the authors say so.</p>
+<p>I would discount the speed headlines. The 4.6x and 11x are against TurboQuant's Triton kernels, and the 152 against 2.7 tok/s is against an fp16 path that was never built for long multi-token verification. Against a well-tuned fp8 backend on MI300X, Octave KV ties on single-user latency and loses a little on batched throughput and TTFT. If you serve Qwen3.8-class hybrid models with very long contexts on MI300X or Radeon, it is worth a staging run now. For anything else, wait for head size 128 and gfx950.</p>
+<h2>Sources</h2>
+<ul>
+<li>ROCm Blogs, <a href="https://rocm.blogs.amd.com/software-tools-optimization/octave-kv/README.html" target="_blank" rel="noopener noreferrer">Octave KV: A Native 3-bit KV Cache for AMD GPUs in vLLM</a>, Miguel Ángel Hidalgo Mora and Doug Lehr, Dec 4, 2026</li>
+<li>vLLM <a href="https://github.com/vllm-project/vllm/pull/59774" target="_blank" rel="noopener noreferrer">PR #59774: Octave KV (ROCM_OCTAVE), native 3-bit KV cache backend for AMD GPUs</a></li>
+<li>vLLM <a href="https://github.com/vllm-project/vllm/issues/59773" target="_blank" rel="noopener noreferrer">RFC #59773: Octave KV, a native 3-bit KV cache for AMD GPUs</a></li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">FP4 KV Cache Without the Accuracy Cliff: What BitDecoding-FP4 Fixes on Blackwell</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
