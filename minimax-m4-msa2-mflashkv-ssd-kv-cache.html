@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MiniMax M4: A 2.74T MoE Whose KV Cache Is Built to Live on SSD — Anpoo Sivanadi</title>
+  <meta name="description" content="MiniMax published the M4 technical report on December 5, 2026." />
+  <link rel="canonical" href="https://asivanadi0.github.io/minimax-m4-msa2-mflashkv-ssd-kv-cache.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="MiniMax M4: A 2.74T MoE Whose KV Cache Is Built to Live on SSD — Anpoo Sivanadi" />
+  <meta property="og:description" content="MiniMax published the M4 technical report on December 5, 2026." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/minimax-m4-msa2-mflashkv-ssd-kv-cache.html" />
+  <meta property="article:published_time" content="2026-12-06T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>MiniMax M4: A 2.74T MoE Whose KV Cache Is Built to Live on SSD</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-06T06:00:00-08:00">6 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>MiniMax published the <a href="https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf" target="_blank" rel="noopener noreferrer">M4 technical report</a> on December 5, 2026. The headline is a 2.74T-parameter, natively multimodal mixture of experts with 66B active parameters per token and a 1M-token context window. The benchmark charts will get most of the attention. I care more about the serving design, because it is a rare case where the attention layer was shaped around the storage hierarchy, not the other way around.</p>
+<p>One caveat first. The report calls M4 open-weight, but the repository README says "We will release the weights soon." Nothing below can be reproduced yet, and every number is MiniMax's own.</p>
+<h2>1. The shape of the model</h2>
+<p>From the report's training setup section: hidden size 7,168, 68 layers with the first four dense, 384 routed experts per MoE layer with top-4 routing plus one shared expert, and an expert FFN intermediate size of 5,120. Attention uses 128 query heads and a single KV head of dimension 256 on every attention layer.</p>
+<p>Those routed experts account for almost all of the parameters. Three matrices per expert, 384 experts, 64 MoE layers: 2.71T parameters (my arithmetic), against the stated 2.74T total. That matters for memory planning, because the experts are also the part trained and served in block-scaled FP4. The report applies quantization-aware training from the 1M-token mid-training stage onward, with the same scheme in training, RL rollouts and deployment. Routed-expert linears use FP4, attention projections and shared-expert linears use FP8. At half a byte per routed weight, the expert weights alone are about 1.35 TB (my arithmetic, ignoring the scale factors).</p>
+<h2>2. MSA2: one KV head, small blocks, a cheap indexer</h2>
+<p>M4 uses MiniMax Sparse Attention 2 on all attention layers. It keeps the two-branch pattern of the earlier MSA: a light index branch scores blocks of the causal context, and a main branch computes exact softmax attention over the selected tokens. The report lists four changes.</p>
+<ul>
+<li><strong>Shared-KV multi-query attention.</strong> All 128 query heads read one cached vector of dimension 256 per token per layer, used as both key and value. The report puts the KV footprint at 4x smaller than MSA. Values use only the 192 non-rotary dimensions, which avoids an inverse rotation that the report says loses precision in BF16 or FP8.</li>
+<li><strong>Fine-grained blocks.</strong> Block size drops from 128 to 16 tokens, and the number of selected blocks goes from 16 to 128. The attention budget stays at 2,048 tokens per query, but selection is 8x finer.</li>
+<li><strong>A compressed indexer.</strong> 16 index query heads and one index key head of dimension 128, with each window of four index keys pooled into one. That cuts indexer compute and key storage by 4x.</li>
+<li><strong>Indexer lookahead.</strong> The block selection for layer n is computed at layer n minus 2, from the residual stream before the MoE block. That gives the system a window of two MoE blocks and one attention block to overlap index scoring and data movement.</li>
+</ul>
+<p>For kernels, the report compares attention-only throughput against MSA, excluding the indexer and top-k. MSA2 is 3.98x in BF16 forward, 1.54x in BF16 backward, 4.48x in FP8 prefill and 8.00x in FP8 decode. The report also says it is the fastest among the tested kernels from other labs, with each method keeping its native head configuration. Treat that as a kernel comparison, not an end-to-end one.</p>
+<h2>3. Why 16 tokens and 256 dimensions is not an accident</h2>
+<p>This is the detail I liked most. With a block of 16 tokens and a head dimension of 256, an 8-bit KV block is 16 times 256 bytes, which is 4,096 bytes. The report notes this equals one 4 KiB SSD page, so reads have no amplification. The page-aligned layout is also the unit of cache allocation in HBM.</p>
+<p>Two small implementation choices follow from the same thinking. At 1M tokens with 16-token blocks there are 65,536 candidate blocks, so a block ID fits in 16 bits. The kernel packs an order-preserving 16-bit score and the block ID into one 32-bit key, so top-k runs on native 32-bit comparisons.</p>
+<h2>4. MFlashKV: what actually goes to SSD</h2>
+<p>In the SSD-backed configuration, complete histories sit on local or remote SSDs. HBM holds the compressed indices, pinned sink and local blocks, and a cache of recently used historical blocks. The lookahead selection becomes a prefetch plan: the planner deduplicates selections across query positions, checks the HBM cache, and reserves slots for missing blocks. A submission kernel issues the reads and exits, and a separate completion kernel validates them before attention runs. No polling kernel stays resident. Attention waits for late reads, but selection never changes because of I/O.</p>
+<p>Some arithmetic helps size this. At 8 bits, one token costs 256 bytes per layer, so 68 layers cost 17,408 bytes per token. A full 1M-token history is about 18.3 GB, or 17.0 GiB, per session (my arithmetic). That is why HBM-only serving limits concurrency, and why a retained multi-turn session is expensive to keep warm.</p>
+<p>The decode-time read volume is bounded instead of growing with context. Worst case, with every selected block missing the HBM cache, one decoded token pulls 2,048 selected tokens times 256 bytes times 68 layers, which is about 34 MiB (my arithmetic). At 100 tokens per second per request that is about 3.6 GB/s of reads per request in the worst case. The report does not give hit rates or SSD bandwidth figures in the section I read, and it defers cache policies and the integrated evaluation to a companion MFlashKV paper. So I cannot tell you how many requests one drive supports. I would not size hardware from this report alone.</p>
+<h2>5. Post-training, and a scheduler worth stealing</h2>
+<p>M4 trains 28 domain experts in parallel across clusters, then merges them into one model with multi-teacher on-policy distillation. The report says mid-training and RL used 20% and 21% of the pre-training compute budget, and that training had no loss spikes.</p>
+<p>The part I found useful for anyone running rollouts is Forge. Agent rollouts vary from minutes to hundreds of tool calls, with idle gaps while tests and installs run. Forge predicts each session's remaining turns and tool return time, and shifts devices between prefill and decode roles. Role switches take 5 to 10 seconds in place, because runtime state and execution graphs are captured at startup and memory is mapped on demand. Against a fixed prefill and decode split, predictive scheduling raises effective rollout throughput by 51%, and by 13% against reactive switching. Those are MiniMax's measurements on its own workload.</p>
+<h2>6. The benchmarks, read plainly</h2>
+<p>Table 2 in the report shows M4 ahead of the open-weight columns on most coding rows. FrontierCode-AA 2.0 is 33.0 for M4 against 28.2 for the best open-weight peer. It trails the proprietary models on nearly every coding row; the one exception I found is SWE-SWEEP, where M4 scores 3.9 against 3.6 for one of them. On Terminal Bench 4.1, M4 scores 56.6 and one open-weight peer scores 68.2. The proprietary models score 59.1 to 65.2. On SWE-Marathon v1.2, M4 is at 44.0 while the proprietary columns run from 58.3 to 73.3.</p>
+<p>The report's limitations section says the same thing in words: a capability gap to frontier proprietary models remains, reasoning effort is not always matched to the task, and benchmark strength does not yet mean efficient real-world computer use.</p>
+<p>The report's headline serving claim is throughput on Chinese domestic accelerators against GB300 results. I am leaving it out. I cannot check those deployments, the configurations are the vendor's, and it tells a GPU operator little about what to buy.</p>
+<h2>My take</h2>
+<p>M4 is interesting as a design more than as a leaderboard entry. Long-context agents hit the HBM wall through KV cache growth, and MiniMax answered by making the cache small per token, selection fine-grained, and the unit of storage match the unit of I/O. A bounded 2,048-token working set per layer is what makes SSD offload plausible at all.</p>
+<p>Three things would change my view. First, the weights, so someone outside MiniMax can run MFlashKV-style paging against a real checkpoint. Second, hit rates and tail latency under multi-turn load, which the report defers. Third, whether vLLM and SGLang get a sparse-attention path that can use the lookahead selection. I covered the other side of this tradeoff in <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">FP4 KV Cache Without the Accuracy Cliff</a>, where the cache stays dense and gets smaller. M4 keeps it large and makes most of it cold.</p>
+<h2>Sources</h2>
+<ul>
+<li>MiniMax, <a href="https://github.com/MiniMax-AI/MiniMax-M4" target="_blank" rel="noopener noreferrer">MiniMax-M4 repository and README</a>, Dec 5, 2026</li>
+<li>MiniMax, <a href="https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf" target="_blank" rel="noopener noreferrer">MiniMax-M4: Scaling Model Intelligence Under Compute Constraints (technical report PDF)</a></li>
+<li>BestHub, <a href="https://www.besthub.dev/articles/minimax-m4-3t-moe-model-scales-rl-to-50-pretraining-compute-on-domestic-chips-7ce5247d0894" target="_blank" rel="noopener noreferrer">MiniMax M4: 3T MoE Model Scales RL to 50% Pretraining Compute on Domestic Chips</a>, Dec 5, 2026 (secondary summary, used only to cross-check)</li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">FP4 KV Cache Without the Accuracy Cliff: What BitDecoding-FP4 Fixes on Blackwell</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
