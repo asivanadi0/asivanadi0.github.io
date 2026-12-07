@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FLUNG 8B: What 6.5 Tokens per Forward Pass Actually Costs on a GPU — Anpoo Sivanadi</title>
+  <meta name="description" content="Black Forest Labs, the lab behind the FLUX image models, put FLUNG 8B on Hugging Face on December 4, 2026, with the paper Towards Training Your Language Flow Model from Scratch (arXiv 2612.06003, submitted December 3)." />
+  <link rel="canonical" href="https://asivanadi0.github.io/flung-8b-flow-language-model-tokens-per-forward-pass.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="FLUNG 8B: What 6.5 Tokens per Forward Pass Actually Costs on a GPU — Anpoo Sivanadi" />
+  <meta property="og:description" content="Black Forest Labs, the lab behind the FLUX image models, put FLUNG 8B on Hugging Face on December 4, 2026, with the paper Towards Training Your Language Flow Model from Scratch (arXiv 2612.06003, submitted December 3)." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/flung-8b-flow-language-model-tokens-per-forward-pass.html" />
+  <meta property="article:published_time" content="2026-12-06T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>FLUNG 8B: What 6.5 Tokens per Forward Pass Actually Costs on a GPU</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-06T18:00:00-08:00">6 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Black Forest Labs, the lab behind the FLUX image models, put <a href="https://huggingface.co/black-forest-labs/flung-8b" target="_blank" rel="noopener noreferrer">FLUNG 8B</a> on Hugging Face on December 4, 2026, with the paper <a href="https://arxiv.org/abs/2612.06003" target="_blank" rel="noopener noreferrer">Towards Training Your Language Flow Model from Scratch</a> (arXiv 2612.06003, submitted December 3). It is a 7.9B-parameter language flow transformer, 9.0B with embeddings, trained from scratch on about 1T tokens of open data. Instead of writing one token per forward pass, it starts each 128-token block as Gaussian noise and refines all 128 positions together.</p>
+<p>The number in every summary is "up to 6.5 tokens per forward pass." That is a real result, but tokens per forward pass is not tokens per second, and it is definitely not tokens per GPU-hour. I read the paper and the sampler code shipped in the repository to work out what a forward pass costs here and when the trade pays off.</p>
+<p>One caveat first. The weights are CC BY-NC 4.0 and the card says the model is "not intended for commercial use or production deployment." This is a research artifact. The paper reports benchmark scores and tokens per forward pass, but no wall-clock latency or throughput. Every timing figure below is my arithmetic, not a measurement.</p>
+<h2>1. The shape of the model</h2>
+<p>From config.json: 34 transformer blocks, model width 3,584, 56 attention heads (head dimension 64), SwiGLU MLPs, a 151,936-token vocabulary, and the noise level fed in through adaptive layer norm in every block. Every head has its own keys and values; there is no grouped-query sharing. The sampler caps prompt plus reply at 16,384 tokens, the SFT training sequence length.</p>
+<p>Training followed the semi-autoregressive block diffusion recipe: each document is packed twice, a clean copy used as context and a noisy copy that is supervised, under block-causal attention. Pre-training used 32-token blocks over about 0.82T tokens, mid-training added 200B tokens, and SFT on 4.7B tokens moved to 128-token blocks. The limitations section says plainly that the duplicate copy roughly doubles training compute relative to autoregressive training on the same data.</p>
+<h2>2. Where 6.5 comes from</h2>
+<p>The SFT teacher uses 128 denoising steps per block, and each step needs two forward passes for self-conditioning guidance. That is 256 passes for 128 tokens, or 0.5 tokens per pass. Two distillation stages cut this down. Guidance distillation folds the second pass into one, and flow-map distillation teaches the model to jump between distant noise levels, so a block needs 32 to 64 steps.</p>
+<p>The released defaults use 64 steps with early stopping: a block stops denoising once its argmax readout has not changed for four consecutive steps. The model card's table:</p>
+<ul>
+<li>64 steps, no early stop: 2 tokens per pass. GSM8K 88.9, MATH 51.0, HumanEval 71.7, IFEval 76.3.</li>
+<li>64 steps with early stop (default): 4.8 tokens per pass. GSM8K 87.9, MATH 50.5, HumanEval 70.7, IFEval 76.0.</li>
+<li>32 steps with early stop: 6.5 tokens per pass. GSM8K 88.5, MATH 49.7, HumanEval 70.3, IFEval 75.6.</li>
+</ul>
+<p>So quality barely moves between 2 and 6.5 tokens per pass. That is the paper's real claim, and it holds up in their numbers: the concurrent Sigma 8B model, which is warm-started from an autoregressive model, degrades sharply going from 2 to 3.6 tokens per pass. The paper's "13x fewer forward passes" is 6.5 divided by the teacher's 0.5 (my arithmetic agrees).</p>
+<h2>3. The pass nobody counts</h2>
+<p>The sampler code (generation_flung.py) describes itself as the lab's vfm-chat serving path, "ported 1:1 for one conversation." The loop is: prefill the prompt into a per-layer K/V cache in 128-token chunks, denoise the next block from noise, commit the argmax, then run that block once more through the model at noise level zero to append its clean K/V to the cache. Only then does the next block start.</p>
+<p>That last step is a full 128-token forward pass, and the sampler's own counter of forwards per block does not include it. So at 6.5 denoising tokens per pass, a block takes about 19.7 denoising passes plus one clean pass, which gives about 6.2 tokens per pass in total (my arithmetic). At the default 4.8, it is about 4.6.</p>
+<p>Two smaller costs follow from the block structure. Decoding stops after the block that contains the end-of-turn token, so a 40-token reply still pays for a full 128-token block, and everything after the end token is computed and thrown away. And the reference cache grows by concatenating tensors each block, which is fine for one conversation and not what you would run under load.</p>
+<h2>4. KV cache and weights</h2>
+<p>Because every one of the 56 heads keeps its own K and V, the cache is wide. In BF16, one token costs 2 x 34 layers x 3,584 values x 2 bytes, which is 487,424 bytes, or 476 KiB per token. A full 16,384-token context is about 8.0 GB (7.4 GiB) per sequence (my arithmetic). The 9.0B parameters are about 18 GB in BF16. One sequence fits comfortably on an 80 GB card, which matches the card's "runs on a single GPU." Batching many long sequences is a different story.</p>
+<h2>5. The roofline arithmetic</h2>
+<p>Here is the trade in plain terms. An autoregressive model of the same size spends about 2 x 7.9B, roughly 15.8 GFLOP of trunk compute, per generated token. FLUNG pushes 128 positions through the trunk on every pass, about 2.0 TFLOP per pass. Counting the clean pass, it spends about 20.7 position-passes per committed token at the 6.5 setting, so about 20x the trunk FLOPs per token of an autoregressive model of the same size (my arithmetic, ignoring attention and the vocabulary projection, which make FLUNG look worse, not better).</p>
+<p>Whether that matters depends on batch size. Take an <a href="https://www.nvidia.com/en-us/data-center/h100/" target="_blank" rel="noopener noreferrer">H100 SXM</a>: 3.35 TB/s of memory bandwidth and 1,979 TFLOPS of BF16 with sparsity, so about 990 dense.</p>
+<ul>
+<li>Batch 1. Reading 18 GB of weights takes about 5.4 ms per pass, and 2.0 TFLOP takes about 2.0 ms at peak, so the pass is memory bound. A block costs about 20.7 passes, or 111 ms, for 128 tokens: a ceiling near 1,150 tokens per second, against about 185 for an autoregressive model reading the same 18 GB once per token. That is the 6.2x, and at batch 1 it is real (my arithmetic, roofline ceilings).</li>
+<li>Two or three sequences. Compute per pass reaches the weight-read time somewhere between batch 2 and 3 at perfect utilization, and earlier at realistic utilization. Past that point each extra sequence adds pass time almost linearly.</li>
+<li>High batch. Once both are compute bound, throughput per GPU is set by FLOPs per token, and FLUNG is paying about 20x per token. An autoregressive model at the same batch would deliver many times more tokens per GPU-hour.</li>
+</ul>
+<p>So the win is a latency win for one or two streams on a big GPU, not a throughput win for a serving fleet. That is the regime where speculative decoding already competes, and speculative decoding keeps the autoregressive model's quality.</p>
+<h2>6. Quality, read plainly</h2>
+<p>Among open discrete diffusion models, FLUNG matches or beats prior baselines on math, code and instruction following, with MT-Bench at 5.68 on par with LLaDA and Dream. The paper also says it "still trails behind" OLMo 3 7B on most benchmarks "by a clear gap." In the matched 1B comparison, where all four models share data, tokenizer and budget, the autoregressive model is ahead of every diffusion variant on all seven tasks. The flow model's edge in that comparison is that it holds quality under aggressive parallel decoding where masked diffusion falls off.</p>
+<h2>My take</h2>
+<p>FLUNG is the most convincing case I have seen that continuous flow models can be trained from scratch into a usable language model, and the robustness to parallel decoding is the real finding. But the headline unit is the wrong one for anyone who pays for GPUs. Count the clean pass, multiply by 128 positions, and you get roughly 20x the compute per token of a same-size autoregressive model. At batch 1 that buys about 6x lower latency on paper; at serving batch sizes it costs throughput.</p>
+<p>What would change my view: measured wall-clock numbers at batch 1, 8 and 32; a variable block size, which the paper lists as future work and which would cut the wasted tail of every reply; and a cache-aware path in vLLM or SGLang. I wrote about a different take on the same idea in <a href="https://asivanadi0.github.io/clover-35b-diffusion-moe-serving.html" target="_blank" rel="noopener noreferrer">Clover-35B-A3B</a>, where a masked diffusion MoE runs into its own batch 1 cost. FLUNG's version is cleaner to reason about because it is dense: the cost is simply 128 positions per pass.</p>
+<h2>Sources</h2>
+<ul>
+<li>Black Forest Labs, <a href="https://huggingface.co/black-forest-labs/flung-8b" target="_blank" rel="noopener noreferrer">FLUNG 8B model card, config and sampler code</a>, Dec 4, 2026</li>
+<li>Abdessaied, Addanki, Sauer, Podell, Rombach, <a href="https://arxiv.org/abs/2612.06003" target="_blank" rel="noopener noreferrer">Towards Training Your Language Flow Model from Scratch</a>, arXiv 2612.06003, Dec 3, 2026</li>
+<li>NVIDIA, <a href="https://www.nvidia.com/en-us/data-center/h100/" target="_blank" rel="noopener noreferrer">H100 Tensor Core GPU specifications</a></li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/clover-35b-diffusion-moe-serving.html" target="_blank" rel="noopener noreferrer">Clover-35B-A3B: serving a diffusion language model</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
