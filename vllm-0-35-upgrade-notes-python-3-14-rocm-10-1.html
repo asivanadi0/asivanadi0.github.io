@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vLLM 0.35 Upgrade Notes: Python 3.14 Images, ROCm 10.1 Without rocm-smi, and Three Defaults That Change Under You — Anpoo Sivanadi</title>
+  <meta name="description" content="vLLM v0.35.0 was published at 11:07 UTC on December 8, 2026, which was 3:07 AM PT." />
+  <link rel="canonical" href="https://asivanadi0.github.io/vllm-0-35-upgrade-notes-python-3-14-rocm-10-1.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="vLLM 0.35 Upgrade Notes: Python 3.14 Images, ROCm 10.1 Without rocm-smi, and Three Defaults That Change Under You — Anpoo Sivanadi" />
+  <meta property="og:description" content="vLLM v0.35.0 was published at 11:07 UTC on December 8, 2026, which was 3:07 AM PT." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/vllm-0-35-upgrade-notes-python-3-14-rocm-10-1.html" />
+  <meta property="article:published_time" content="2026-12-08T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>vLLM 0.35 Upgrade Notes: Python 3.14 Images, ROCm 10.1 Without rocm-smi, and Three Defaults That Change Under You</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-08T06:00:00-08:00">8 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>vLLM <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">v0.35.0</a> was published at 11:07 UTC on December 8, 2026, which was 3:07 AM PT. The release notes count 1,709 commits from 571 contributors, 193 of them new. The previous release was v0.34.0 on November 16, which I covered in my <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">vLLM 0.34 upgrade notes</a>.</p>
+<p>Same approach as last time. I skip most of the model-specific kernel work and focus on what changes when you roll a new image across a fleet: the base image, the defaults, the removals and the security fixes. Numbers come from the release notes and the linked PRs. Anything that is my own reading or arithmetic is labeled.</p>
+<h2>1. Every image moves to Python 3.14</h2>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/68457" target="_blank" rel="noopener noreferrer">#68457</a> makes Python 3.14 the default for every Docker image and for CI: CUDA, CPU, XPU, ROCm, plus the s390x and ppc64le bases. The PR says the request came from users who wanted CVE fixes in newer Python, and that every package in the CUDA, ROCm, XPU and CPU runtime requirements has 3.14 wheels, with one TPU exception.</p>
+<p>What breaks: anything you mount into the container that was built for Python 3.12. The release notes say it directly: rebuild or update custom 3.12 extensions or site-packages mounted into release containers. The ROCm rocm101 wheels are Python 3.14 only, so a 3.12 host venv on an AMD node will not install them.</p>
+<p>The CUDA side moves too. The default build goes from CUDA 13.0.3 to CUDA 13.2.1 with flashinfer-python 0.7.6.post1, and the core pins are now transformers &gt;= 5.16.1, &lt; 5.26.0 (CI runs 5.25.1), compressed-tensors 0.20.1 and xgrammar 0.2.9. If you pin transformers in a derived image, check it against that range before anything else.</p>
+<h2>2. ROCm 10.1 and the end of rocm-smi</h2>
+<p>The ROCm images and wheels move to ROCm 10.1 with torch 2.13.0+rocm10.1.0, AITER v0.1.30.post2 and MORI v1.2.4. PR <a href="https://github.com/vllm-project/vllm/pull/62536" target="_blank" rel="noopener noreferrer">#62536</a> lists the part that matters to operators: rocm-smi_lib was removed from 10.1, and amd-smi is now included, so a separate pip install of amd-smi is no longer needed.</p>
+<p>The PR is honest that the swap "broke a number of things": KV connector tests, every test that called rocm-smi, and Ray, which had to be updated because the older version depended on rocm-smi. They also added a .pth file so amd-smi is always importable.</p>
+<p>My reading: if your node exporters, health checks or sidecars shell out to rocm-smi inside the vLLM container, they will stop working with this image. Grep your DaemonSets and probes for rocm-smi before the rollout, and pin a Ray version that uses amd-smi if you run Ray on AMD nodes.</p>
+<h2>3. Three defaults that change under you</h2>
+<p><strong>Pipeline-parallel transport now uses copy engines.</strong> PR <a href="https://github.com/vllm-project/vllm/pull/65896" target="_blank" rel="noopener noreferrer">#65896</a> moves PP activations between stages with CUDA copy engines instead of NCCL send and receive, on by default where every PP rank supports it over NVLink. The selector is VLLM_PP_TRANSPORT: auto (default), nccl or copy_engine. The goals are zero-SM copies that do not compete with persistent kernels, and a GPU-side wait instead of an NCCL rendezvous. The PR reports median TTFT down 13 to 20% near saturation with 1.5 to 10K new tokens, 1 to 12% with 16 to 30K, and at light load a paired median per request between -14 and +0.1 ms. The log line PP transport: copy engines tells you which path you got. If you see PP behavior change after the upgrade, VLLM_PP_TRANSPORT=nccl is the A/B switch.</p>
+<p><strong>MoE all-to-all now defaults to flashinfer_nvlink_one_sided on Blackwell and Rubin.</strong> PR <a href="https://github.com/vllm-project/vllm/pull/54268" target="_blank" rel="noopener noreferrer">#54268</a> enables it for B200/B300, GB200/GB300 and VR200 only. The end-to-end claim is 10.5% over the previous allgather_reducescatter default on disaggregated serving of a 397B NVFP4 model. The microbenchmark table is more useful. At EP8 the one-sided path is 2.00x at 128 tokens per rank on B200 and 2.64x at 256 tokens on GB200 across two MNNVL nodes, then the gap closes to 1.10x and 1.15x at 16,384 tokens. So the win is concentrated in decode-sized batches. Hopper and AMD are untouched.</p>
+<p><strong>The async renderer now runs 4 tokenization workers.</strong> PR <a href="https://github.com/vllm-project/vllm/pull/69041" target="_blank" rel="noopener noreferrer">#69041</a> changes --renderer-num-workers from 1 to 4 for online serving; offline stays at 1. The PR's test is extreme on purpose: an NVFP4 MoE checkpoint on B200 with data parallel 8 and expert parallel, random prompts with a 99,201-token prefix, concurrency 1,024. Output throughput went from 26,816 to 46,975 tok/s and median TTFT from 21.4 s to 0.47 s. Sixteen workers was worse than four (44,193 tok/s). That is about 1.75x (my arithmetic matches the PR's x1.75). For short-prompt traffic I would expect little change, but the extra threads cost CPU on the frontend, so watch host CPU limits on tightly packed pods.</p>
+<p>A fourth, smaller one: embedding and lm_head LoRA are now opt-in (PR <a href="https://github.com/vllm-project/vllm/pull/69354" target="_blank" rel="noopener noreferrer">#69354</a>). Adapters that carry those weights load with a warning and skip them unless you pass --lora-enable-vocab-modules. That is a silent quality change if your adapters were trained with a modified lm_head.</p>
+<h2>4. Removals that fail loudly</h2>
+<p>These will stop a server from starting, which is the good kind of failure:</p>
+<ul>
+<li>Mamba1 models and kernels: MambaForCausalLM, FalconMambaForCausalLM, JambaForCausalLM, the MAMBA1 attention backend and selective_scan_fwd.</li>
+<li>DBRX and JinaEmbeddingsV5Model, plus a few other model families.</li>
+<li>The lm-format-enforcer structured-outputs backend.</li>
+<li>Flags: --mamba-cache-mode, --log-config-file, indexer_tp_shard_min_rows and --disable-cascade-attn.</li>
+<li>Fast Start IPC copy mode, and TORCH_SDPA is now rejected for decoder attention.</li>
+</ul>
+<p>Deprecated for removal in v0.37.0: the legacy grpc_server, api_server and run_batch entry points, and the TorchAO quantization backend. If your launch scripts still call api_server directly, this is the release to change them.</p>
+<h2>5. Security fixes worth reading</h2>
+<p>The notes count 24 security PRs. Two stand out for anyone running a shared endpoint.</p>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/53131" target="_blank" rel="noopener noreferrer">#53131</a> widens 32-bit pointer arithmetic to 64-bit in RMSNorm, FP8 norm-quant, MoE routing and W8A16 GEMM kernels. The bug: blockIdx.x times a 32-bit stride wraps at 2^32, so a block can read or write another request's hidden state in the same batch. The PR marks rms_norm_kernel as "confirmed exploitable with PoC". With hidden size 8,192 the overflow triggers at about 524,288 tokens in one batch. Large prefill batches on long-context deployments can get there.</p>
+<p>PR <a href="https://github.com/vllm-project/vllm/pull/52794" target="_blank" rel="noopener noreferrer">#52794</a> fixes an API-key bypass. When --root-path was a non-segment prefix of a guarded route, for example /v against /v1/models, the middleware stripped the prefix as a plain string, skipped auth, and Starlette still routed the request. If you run vLLM behind a path prefix with --api-key, upgrade or check your root path.</p>
+<p>Smaller but useful: a per-prompt media preprocessing budget, VLLM_MAX_MEDIA_PREPROCESSING_BYTES, defaulting to about 683 MiB, and PyNvVideoCodec &gt;= 2.2.4 to pick up three FFmpeg CVE fixes.</p>
+<h2>6. Performance claims I would test first</h2>
+<p>The release has many model-specific numbers. These are the ones that look general enough to matter, each from the release notes:</p>
+<ul>
+<li>DeepSeek-V4 and V4.1 now run on A100 (SM80) and H100 (SM90) with CuTe DSL decode kernels, which opens older fleets to that model family.</li>
+<li>On AMD, DeepSeek-V4.1-Flash TP8 with --monokernel on gfx942: 2.16x faster decode step at concurrency 1 and 1.71x at concurrency 4 on 8x MI300X.</li>
+<li>mxfp4_mla KV cache on ROCm: 3.76x tokens per GiB versus BF16. Per-tensor FP8 KV cache on ROCm: +12.5% capacity and up to +7.6% throughput.</li>
+<li>HiSparse keeps a single offloaded indexer copy across TP ranks: 4x host memory savings at TP4.</li>
+<li>Intel XPU graph mode (FULL_AND_PIECEWISE) across 6 recipes: up to 7.9x single-request decode throughput.</li>
+<li>ECTieringConnector filesystem tiering for the encoder cache: -34.4% replay mean TTFT and +25.8% request throughput.</li>
+</ul>
+<p>All of these are single-configuration measurements from the PR authors. Concurrency-1 decode speedups like the MI300X monokernel number say little about throughput at the batch sizes most fleets run.</p>
+<h2>My take</h2>
+<p>This is a base-image release more than a feature release, and that is where the upgrade risk is. Python 3.14 and the rocm-smi removal will break things around vLLM, not inside it: mounted extensions, monitoring sidecars, Ray versions. The three default changes are all measured improvements, but each changes a hot path (PP handoff, MoE all-to-all, tokenization), so I would canary with the old values one switch at a time: VLLM_PP_TRANSPORT=nccl, the previous all2all backend, and --renderer-num-workers 1.</p>
+<p>The two security fixes are the reason I would not wait long. The cross-request overflow and the auth bypass both affect shared endpoints, and both are fixed only from this release forward. My order would be: rebuild derived images on 3.14, fix rocm-smi callers, canary with old defaults pinned, then remove the pins one at a time while watching TTFT and host CPU.</p>
+<h2>Sources</h2>
+<ul>
+<li>vLLM, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">v0.35.0 release notes</a>, Dec 8, 2026</li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/68457" target="_blank" rel="noopener noreferrer">#68457: Make Python 3.14 the default for images and CI</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/62536" target="_blank" rel="noopener noreferrer">#62536: Update ROCm to 10.1 and MORI to v1.2.4 and amd-smi fixes</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/65896" target="_blank" rel="noopener noreferrer">#65896: Copy-engine PP transport, on by default where supported</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/54268" target="_blank" rel="noopener noreferrer">#54268: enable all2all fi_one_sided by default only for Blackwell and Rubin</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/69041" target="_blank" rel="noopener noreferrer">#69041: Default --renderer-num-workers to 4 for the async renderer</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/69354" target="_blank" rel="noopener noreferrer">#69354: Make embedding and lm_head LoRA opt-in</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/53131" target="_blank" rel="noopener noreferrer">#53131: Widen int32 pointer arithmetic to int64 in CUDA kernels</a></li>
+<li>vLLM PR <a href="https://github.com/vllm-project/vllm/pull/52794" target="_blank" rel="noopener noreferrer">#52794: Fix root path matching in auth middleware</a></li>
+<li>My earlier post: <a href="https://asivanadi0.github.io/vllm-0-34-upgrade-notes.html" target="_blank" rel="noopener noreferrer">vLLM 0.34 upgrade notes</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
