@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Multicast GEMM on MI455X: A 12% Gain From Cutting L2 Traffic, and Why the Clock Explains Most of It — Anpoo Sivanadi</title>
+  <meta name="description" content="AMD&#x27;s ROCm blog published Accelerating GEMM with Multicast on MI455X: A Gluon Walkthrough on December 8, 2026, by Alexander Weinrauch and Lixun Zhang." />
+  <link rel="canonical" href="https://asivanadi0.github.io/gluon-multicast-gemm-workgroup-clusters-mi455x.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Multicast GEMM on MI455X: A 12% Gain From Cutting L2 Traffic, and Why the Clock Explains Most of It — Anpoo Sivanadi" />
+  <meta property="og:description" content="AMD&#x27;s ROCm blog published Accelerating GEMM with Multicast on MI455X: A Gluon Walkthrough on December 8, 2026, by Alexander Weinrauch and Lixun Zhang." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/gluon-multicast-gemm-workgroup-clusters-mi455x.html" />
+  <meta property="article:published_time" content="2026-12-10T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Multicast GEMM on MI455X: A 12% Gain From Cutting L2 Traffic, and Why the Clock Explains Most of It</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-10T06:00:00-08:00">10 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>AMD's ROCm blog published <a href="https://rocm.blogs.amd.com/software-tools-optimization/triton-gluon-multicast/README.html" target="_blank" rel="noopener noreferrer">Accelerating GEMM with Multicast on MI455X: A Gluon Walkthrough</a> on December 8, 2026, by Alexander Weinrauch and Lixun Zhang. It takes the compute-bound BF16 GEMM from <a href="https://github.com/ROCm/aiter/blob/ab20344c453da3b35b33f6f422447021d318f949/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py" target="_blank" rel="noopener noreferrer">AITER</a>, adapts it to use two MI455X features (workgroup clusters and multicast loads), and reports 8.2% to 12.0% more throughput at two square sizes, peaking at 2893 TFLOPS.</p>
+<p>A 12% kernel win is nice but not unusual. What makes this post worth a careful read is the explanation. The authors do not claim the speedup comes from less memory traffic. They show that the kernel was already hiding its loads, and then they show evidence that most of the gain comes from the shader clock running faster because the memory system is doing less work.</p>
+<h2>1. What the hardware shares</h2>
+<p>The setup in the post:</p>
+<ul>
+<li>A workgroup runs on a Workgroup Processor (WGP). MI455X groups 16 WGPs into each Shader Engine (SE).</li>
+<li>A cluster is up to 16 workgroups that run concurrently inside one SE, each on a different WGP, with hardware synchronization between them. The 16-workgroup cluster in this post fills one whole SE.</li>
+<li>The Tensor Data Mover (TDM) moves input tiles asynchronously from global memory into each workgroup's Local Data Share (LDS), and WMMA instructions consume them.</li>
+</ul>
+<p>The <a href="https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html" target="_blank" rel="noopener noreferrer">MI455X product page</a> lists 256 WGPs, a 192 MB L2, 432 GB of HBM4 at 23.3 TB/s, a 2400 MHz peak engine clock and 5 PFLOPs of peak dense BF16 matrix throughput. At 16 WGPs per SE, that is 16 Shader Engines per GPU (my arithmetic).</p>
+<p>Without multicast, the L2 sends a separate response for every workgroup's load, even when all of them ask for the same bytes. With multicast, matching requests from workgroups in the same cluster are combined before they reach L2. L2 does one access and sends one response to the SE, which broadcasts it to the participating WGPs.</p>
+<p>Two things do not change, and the post is careful about both. HBM traffic stays the same. And each workgroup still gets its own copy in its own LDS; no workgroup can read another member's LDS. The only path that gets cheaper is L2 to SE.</p>
+<h2>2. The arithmetic of a 4x4 cluster</h2>
+<p>Each workgroup keeps its 256x256 output tile and steps through K in chunks of 64. With BF16 inputs, each A tile (256x64) and each B tile (64x256) is 32 KiB.</p>
+<p>In a 4x4 arrangement, 16 workgroups cover a 1024x1024 output tile. Each row of four shares an A tile, and each column of four shares a B tile. Per K step:</p>
+<ul>
+<li>Without multicast, 16 workgroups request 32 tiles, or 1 MiB.</li>
+<li>Only 4 distinct A tiles and 4 distinct B tiles are needed, which is 256 KiB.</li>
+<li>If all four requests for each tile combine, the L2-to-SE payload drops from 1 MiB to 256 KiB, a 75% cut.</li>
+</ul>
+<p>The post notes the real saving depends on how many requests the hardware actually combines.</p>
+<h2>3. What the compiler figures out for you</h2>
+<p>This is the part I found most useful for anyone writing kernels. Neither the TDM calls nor the layouts contain an explicit multicast argument. The programmer describes how tensors are distributed across workgroups, and the compiler derives the multicast masks.</p>
+<p>The output layout splits the 1024x1024 accumulator so that workgroup-ID bits 0 and 1 choose M and bits 2 and 3 choose N. For operand A, the bases that select N are set to zero. A zero basis means flipping that workgroup-ID bit does not change which A tile you need, which is exactly the definition of sharing. Triton reads those free bits and turns them into a 16-bit membership mask in the TDM descriptor:</p>
+<ul>
+<li>For workgroup 0, A is shared with workgroups 0, 4, 8 and 12 (mask 0x1111), and B with 0, 1, 2 and 3 (mask 0x000f).</li>
+<li>For workgroup 6, the A group is 2, 6, 10 and 14 (mask 0x4444), and the B group is 4, 5, 6 and 7 (mask 0x00f0).</li>
+</ul>
+<p>Every member still issues its own TDM instruction. The mask only tells the hardware who may share the response.</p>
+<p>There is a hardware limit that shapes the cluster choice. The hardware can combine up to five requests, but Gluon's groups are powers of two, so a group tops out at four workgroups. Adding more than four workgroups along one cluster dimension does not add savings on that dimension. That is why the post says 4x4 is a better GEMM cluster than 16x1.</p>
+<h2>4. Timing matters: the cluster barrier</h2>
+<p>Being in the same multicast group is not enough. Requests only combine if they arrive within a combining window. If workgroup 6 gets one K step ahead of workgroups 2, 10 and 14, its request for the next A tile goes to L2 alone.</p>
+<p>The measured kernel puts a cluster barrier in the K loop, exposed in Gluon as an arrive and wait pair, to keep all 16 workgroups at roughly the same K iteration. The split form lets the TDM wait, LDS reads and buffer updates run between arrive and wait. The authors are explicit that the barrier improves timing but does not guarantee combining, and that removing it keeps the kernel correct as long as the local TDM wait stays.</p>
+<h2>5. The numbers</h2>
+<p>Setup: BF16 inputs and outputs, FP32 accumulator, 256x256 tile per workgroup, K tile 64, four LDS buffers, four waves per workgroup, built with a compiler based on Triton commit 2a514c0f887b. L2 was cleared before each measured sample. Results against the single-workgroup AITER baseline:</p>
+<ul>
+<li>8192x8192x8192: 2583 TFLOPS to 2893 TFLOPS, 12.0% faster, saving 45.7 microseconds per call.</li>
+<li>16384x16384x16384: 2479 TFLOPS to 2682 TFLOPS, 8.2% faster, saving 267.6 microseconds per call.</li>
+</ul>
+<p>Against the 5 PFLOPs peak BF16 figure on the product page, the best result is about 58% of peak and the baseline about 52% (my arithmetic). So there was room left, and this technique took a real slice of it without touching the math.</p>
+<p>The L2 counters at 8192, from rocprofv3 GL2C_HIT and GL2C_MISS, medians over ten dispatches:</p>
+<ul>
+<li>Hit events per dispatch fell from 62,178,889 to 15,026,323.5, down 75.83%.</li>
+<li>Miss events barely moved, 2,635,758 to 2,612,079, down 0.90%.</li>
+<li>Total hit plus miss events fell 72.82%.</li>
+<li>Hit rate dropped from 95.93% to 85.20%.</li>
+</ul>
+<p>The hit rate falling by 10.73 points is the good result here. The baseline's high hit rate came from serving the same tile four times. Combine those requests and the repeats disappear, while the real misses stay. If you watch hit rate as a health metric on GPU kernels, this is a clean example of why that can mislead you. The authors also note these are full-dispatch counters that include output traffic and parameter reads, so they are not a direct measurement of operand bytes on the L2-to-SE path.</p>
+<h2>6. Where the speedup actually comes from</h2>
+<p>The kernel already hides most of its load latency behind compute, so less memory traffic alone should not make it much faster. The authors collected Advanced Thread Trace data after 600 warmup iterations:</p>
+<ul>
+<li>Shader cycle count went up 1.54%.</li>
+<li>Runtime went down 2.64%.</li>
+<li>That implies an effective shader clock about 4.3% higher.</li>
+</ul>
+<p>More cycles in less time means the clock went up. Their hypothesis is that less memory-system activity frees power budget, and the GPU spends it on shader clock. They caution that the profiler's numbers do not match the benchmark exactly, since profiling adds overhead and may itself change the power budget, but they call it very strong evidence that a large part of the speedup comes from freed power.</p>
+<h2>My take</h2>
+<p>On a power-limited accelerator, memory traffic you do not need costs you compute clock even when it costs you no latency. That flips a habit I see often in kernel tuning: if a profiler shows loads fully overlapped, people stop caring about the loads. This post is a measured counterexample. Removing redundant L2 work on a kernel that was not waiting on memory still bought about 4% more clock.</p>
+<p>For people running clusters rather than writing kernels, two things follow. First, kernel speedups like this one will vary with power cap, cooling and whatever else is drawing from the same budget, so I would expect the gain on a throttled node or a node with a lower power limit to differ from a lab number. Second, if you compare GEMM throughput across nodes in burn-in, a multicast-enabled kernel is also quietly a power test.</p>
+<p>The limits are clear in the post. This is one BF16 GEMM, two square shapes, a branch of a Triton fork, and a vendor's own measurements. Groups are capped at four, and combining depends on timing that the barrier only encourages. I would want to see ragged and skinny shapes, FP8 and MXFP4, and the gain under a fixed lower power limit before I counted on it in production. The <a href="https://github.com/ROCm/triton/blob/aweinrau/gluon-bf16-multicast-blog/third_party/amd/python/examples/gluon/bf16_gemm_multicast.py" target="_blank" rel="noopener noreferrer">standalone example</a> makes that easy to check on your own shapes, and the post's suggestion to track absolute L2 hit and miss counts next to throughput, rather than hit rate, is the right habit.</p>
+<h2>Sources</h2>
+<ul>
+<li>AMD ROCm Blogs, <a href="https://rocm.blogs.amd.com/software-tools-optimization/triton-gluon-multicast/README.html" target="_blank" rel="noopener noreferrer">Accelerating GEMM with Multicast on MI455X: A Gluon Walkthrough</a>, Dec 8, 2026</li>
+<li>AMD, <a href="https://www.amd.com/en/products/accelerators/instinct/mi400/mi455x.html" target="_blank" rel="noopener noreferrer">Instinct MI455X product page</a></li>
+<li>ROCm AITER, <a href="https://github.com/ROCm/aiter/blob/ab20344c453da3b35b33f6f422447021d318f949/aiter/ops/triton/_gluon_kernels/gfx1250/gemm/basic/gemm_a16w16.py" target="_blank" rel="noopener noreferrer">Gluon BF16 GEMM baseline (gemm_a16w16.py)</a></li>
+<li>ROCm Triton, <a href="https://github.com/ROCm/triton/blob/aweinrau/gluon-bf16-multicast-blog/third_party/amd/python/examples/gluon/bf16_gemm_multicast.py" target="_blank" rel="noopener noreferrer">standalone multicast GEMM example</a></li>
+<li>Triton, <a href="https://triton-lang.org/main/gluon/index.html" target="_blank" rel="noopener noreferrer">Gluon programming guide</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
