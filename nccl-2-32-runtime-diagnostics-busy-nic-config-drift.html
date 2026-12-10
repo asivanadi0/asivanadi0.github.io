@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NCCL 2.32 Runtime Diagnostics: Finding the Busy NIC and the One Drifted Node Before They Cost a Run — Anpoo Sivanadi</title>
+  <meta name="description" content="NVIDIA&#x27;s technical blog published Solve NCCL Communication Issues Faster with Runtime Diagnostics on December 9, 2026." />
+  <link rel="canonical" href="https://asivanadi0.github.io/nccl-2-32-runtime-diagnostics-busy-nic-config-drift.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="NCCL 2.32 Runtime Diagnostics: Finding the Busy NIC and the One Drifted Node Before They Cost a Run — Anpoo Sivanadi" />
+  <meta property="og:description" content="NVIDIA&#x27;s technical blog published Solve NCCL Communication Issues Faster with Runtime Diagnostics on December 9, 2026." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/nccl-2-32-runtime-diagnostics-busy-nic-config-drift.html" />
+  <meta property="article:published_time" content="2026-12-09T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>NCCL 2.32 Runtime Diagnostics: Finding the Busy NIC and the One Drifted Node Before They Cost a Run</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-09T18:00:00-08:00">9 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>NVIDIA's technical blog published <a href="https://developer.nvidia.com/blog/solve-nccl-communication-issues-faster-with-runtime-diagnostics/" target="_blank" rel="noopener noreferrer">Solve NCCL Communication Issues Faster with Runtime Diagnostics</a> on December 9, 2026. The framework itself shipped in NCCL 2.31. What 2.32 adds is a network bandwidth check in the active suite and a wider set of RAS checks. The current tag on GitHub is <a href="https://github.com/NVIDIA/nccl/releases/tag/v2.32.7-1" target="_blank" rel="noopener noreferrer">v2.32.7-1</a>, and the <a href="https://docs.nvidia.com/deeplearning/nccl/release-notes/rel_2-32-3.html" target="_blank" rel="noopener noreferrer">2.32.3 release notes</a> list the RAS additions.</p>
+<p>The problem this addresses is one I see constantly on GPU clusters. A job is slow or hangs, the error surfaces as a NCCL error, and NCCL gets blamed for something that lives below it (a down NVLink, a busy NIC, a missing Fabric Manager) or above it (a stuck data loader, a rank that never joins the collective). The post says it plainly: fixing these problems is rarely the hard part. Finding which node and which setting is responsible is.</p>
+<h2>1. Two modes, very different costs</h2>
+<p>NCCL now has two kinds of built-in diagnostics, and they are documented separately in the user guide under <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/diagnostics.html" target="_blank" rel="noopener noreferrer">Diagnostics</a> and <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html" target="_blank" rel="noopener noreferrer">RAS Diagnostics</a>.</p>
+<p><strong>Active diagnostics</strong> run synchronously during communicator initialization when you set NCCL_RUN_DIAGNOSTICS=1. They exercise real hardware before any NCCL traffic, so a failure points at the system rather than the application. They are off by default.</p>
+<p><strong>RAS diagnostics</strong> run asynchronously inside the RAS subsystem, which is already present in every NCCL process. They compare inventory and configuration across ranks and never touch the data path. You can turn them on at init with NCCL_RUN_RAS_DIAGNOSTICS=1, or query a running job from the side with ncclras -D, even if the variable was not set at launch.</p>
+<p>Both are informational only. A flagged condition prints an [INFO] line and never aborts communicator creation.</p>
+<p>The cost difference shows up in the sample outputs. The active run in the busy-NIC walkthrough completed in 5781.1 ms across 8 ranks. The RAS run in the drift walkthrough completed in 41.8 ms across 512 RAS peers. The user guide's P2P-only example finishes in 245.3 ms across 8 ranks. So active diagnostics cost a few seconds per communicator init on a multi-node job, and RAS costs effectively nothing (my reading of the three sample outputs, not a benchmark).</p>
+<h2>2. What 2.32 adds</h2>
+<p>Active side:</p>
+<ul>
+<li>A bandwidth check that runs ib_write_bw over the InfiniBand devices NCCL selected, covering same-NIC and cross-NIC paths, from GPU memory (including DMA-BUF) when both ends support it and host memory otherwise.</li>
+</ul>
+<p>RAS side:</p>
+<ul>
+<li>PCIe configuration: rdma_topo check for topology and ACS, with fallback checks on IOMMU mode and groups and on NIC ATS state when rdma_topo is inconclusive. These are the settings GPUDirect RDMA depends on.</li>
+<li>GPU Xid and NVSwitch SXid collection from the kernel log, mapped to the host and classified into remediation groups. This needs privileged access to the kernel log.</li>
+<li>NVIDIA driver version consistency across ranks.</li>
+<li>NVLink link-count and link-speed consistency, extending the 2.31 operational-state check.</li>
+<li>Transport path detection, which reports whether ranks talk over NVLink, PCIe, chip-to-chip or the network, so a node that quietly fell back from NVLink to PCIe stands out.</li>
+</ul>
+<p>The post says the 2.32 RAS suite is eleven checks.</p>
+<h2>3. Walkthrough one: a busy NIC with no errors</h2>
+<p>The setup is a two-node job where every link shows active in ibstat at the expected rate, yet collectives run at a fraction of normal speed. To reproduce it, the authors start an ib_write_bw pair on mlx5_0 streaming 1 MiB messages with 16 queue pairs, a stand-in for a forgotten benchmark, then run all_reduce_perf from nccl-tests with NCCL_RUN_DIAGNOSTICS=1.</p>
+<p>The diagnostic reports same-NIC bandwidth of 136.1 / 440.0 / 440.4 Gbit/s (min / median / max) across 8 ranks, and flags ranks 1 and 5 at 136.1 Gbit/s, more than 30% off the median. That is about 31% of the median (my arithmetic). The fix is ordinary RDMA hygiene: rdma resource show qp link mlx5_0/1, filter out NCCL's own queue pairs, find the pid holding the rest, kill it. The rerun reports 439.6 / 440.7 / 441.2 Gbit/s, every rank within about 1% of the median.</p>
+<p>The useful rule from this example: when the outliers are below the median, suspect the outliers, not the crowd. A busy NIC only hurts the ranks that tested it, so the median stays honest.</p>
+<p>The user guide fills in how the check works. Nodes are ordered into a ring and tested pairwise in two phases. Each measurement streams 1000 messages of 64 KiB, and a healthy link finishes in well under a second. Any rank more than 30 percent from the median, in either direction, gets an [INFO] line, capped at 8 lines per mode. Each rank measures only the device of its first channel, so a node using more NICs than the one tested is only partly covered, and rank 0 prints a note when that happens.</p>
+<h2>4. Walkthrough two: one node out of 64</h2>
+<p>This is the example I would put in front of every cluster team. A 64-node, 512-rank H100 job runs about 30% slower than it did the week before. No errors. NCCL_DEBUG=INFO looks normal on the ranks someone happened to check.</p>
+<p>Running ncclras -D against the live job returns clean results for GPU inventory, CUDA driver version, graphics driver version, ECC, NVLink (18 links per GPU), Xid/SXid, rdma_topo and paths. One check flags a mismatch: NCCL_IB_HCA is set to mlx5_0,mlx5_1,mlx5_3,mlx5_4 on 504 ranks and unset on ranks 504 through 511.</p>
+<p>The cause was a reimaged node with an empty /etc/nccl.conf. With NCCL_IB_HCA unset, NCCL picked HCAs on its own, including a storage-facing NIC that shares a PCIe switch with GPUs. Collectives run at the pace of the slowest rank, so 8 of 512 ranks, about 1.6% of the job (my arithmetic), cost the whole job about 30%.</p>
+<p>Two details matter here. First, the check treats unset as a value. A check that only compared set values would have missed this. Second, NCCL reads NCCL_* settings from the real environment first, then NCCL_CONF_FILE or ~/.nccl.conf, then /etc/nccl.conf, and the first match wins. The settings are read at communicator creation, so the fix needs a job restart.</p>
+<h2>5. What this needs from the node image and the scheduler</h2>
+<p>My reading, from the user guide's prerequisites, for anyone running these jobs on Kubernetes or Slurm:</p>
+<ul>
+<li><strong>perftest in the image.</strong> The bandwidth check requires ib_write_bw on every participating node. In containers, that means the job image, not the host.</li>
+<li><strong>Resolvable host names.</strong> The client side of each measurement connects to the server's host name. On Kubernetes that usually means a headless Service or equivalent DNS for the worker pods.</li>
+<li><strong>Privileges for the deeper checks.</strong> Xid/SXid scanning reads /dev/kmsg or dmesg and falls back to log files, and the PCI checks use rdma_topo and lspci. An unprivileged pod will get partial answers, reported as [INFO] for incomplete information.</li>
+<li><strong>The RAS port.</strong> ncclras talks to port 28028 by default, and plain netcat works too (echo diagnostics | nc host 28028). The guide points to NCCL_RAS_ADDR for address configuration and security considerations. Decide who can reach that port before you rely on it.</li>
+<li><strong>One request at a time.</strong> A second on-demand request to a process returns BUSY and is not queued.</li>
+</ul>
+<p>Under Slurm, the post's recipe is srun --jobid=$JOBID --overlap --ntasks=1 ncclras -D. The Kubernetes equivalent is an exec into any worker pod.</p>
+<h2>My take</h2>
+<p>The RAS half is the part I would turn on everywhere. At 41.8 ms across 512 peers it is cheap enough to print at every communicator init, and the configuration drift it catches (a stale /etc/nccl.conf, a different driver, one GPU with fewer active NVLinks) is exactly the class of problem that turns into "the job is slower this week" with nothing in the logs. Saving the first ncclras -D report of a known-good run and diffing later runs against it, as the post suggests, is a small habit with a big payoff.</p>
+<p>The active half I would use more selectively. A few seconds per init is fine for a long training job and expensive for short-lived communicators or frequent elastic restarts. I would enable it on the first launch after any node maintenance or reimage, and in burn-in, rather than on every job. Its coverage limit is worth remembering: it tests only the first-channel NIC per rank, so a clean result on a multi-NIC node is not a clean bill of health for every rail.</p>
+<p>Neither mode replaces node-level health checks before scheduling. The guide says RAS does not provide a comprehensive assessment of cluster health. What these checks add is a view from inside the job, across all ranks at once, which is the view that has been missing.</p>
+<h2>Sources</h2>
+<ul>
+<li>NVIDIA Technical Blog, <a href="https://developer.nvidia.com/blog/solve-nccl-communication-issues-faster-with-runtime-diagnostics/" target="_blank" rel="noopener noreferrer">Solve NCCL Communication Issues Faster with Runtime Diagnostics</a>, Dec 9, 2026</li>
+<li>NCCL user guide, <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/diagnostics.html" target="_blank" rel="noopener noreferrer">Diagnostics</a></li>
+<li>NCCL user guide, <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/ras.html" target="_blank" rel="noopener noreferrer">RAS and RAS Diagnostics</a></li>
+<li>NCCL, <a href="https://docs.nvidia.com/deeplearning/nccl/release-notes/rel_2-32-3.html" target="_blank" rel="noopener noreferrer">2.32.3 release notes</a></li>
+<li>NCCL, <a href="https://github.com/NVIDIA/nccl/releases/tag/v2.32.7-1" target="_blank" rel="noopener noreferrer">v2.32.7-1 release on GitHub</a></li>
+<li>NCCL, <a href="https://github.com/NVIDIA/nccl/discussions/2381" target="_blank" rel="noopener noreferrer">Runtime Diagnostics announcement on GitHub</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
