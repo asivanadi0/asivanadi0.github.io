@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muse Spark Open Pretraining on Vera Rubin NVL72: What Sits Behind the 4x, From Parallel Layout to Memory — Anpoo Sivanadi</title>
+  <meta name="description" content="The PyTorch blog published Meta and NVIDIA Accelerate a Muse Spark Open Pretraining Workload 4x on Vera Rubin NVL72 with TorchTitan on December 10, 2026." />
+  <link rel="canonical" href="https://asivanadi0.github.io/muse-spark-open-pretraining-torchtitan-vera-rubin-parallel-layout.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Muse Spark Open Pretraining on Vera Rubin NVL72: What Sits Behind the 4x, From Parallel Layout to Memory — Anpoo Sivanadi" />
+  <meta property="og:description" content="The PyTorch blog published Meta and NVIDIA Accelerate a Muse Spark Open Pretraining Workload 4x on Vera Rubin NVL72 with TorchTitan on December 10, 2026." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/muse-spark-open-pretraining-torchtitan-vera-rubin-parallel-layout.html" />
+  <meta property="article:published_time" content="2026-12-11T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Muse Spark Open Pretraining on Vera Rubin NVL72: What Sits Behind the 4x, From Parallel Layout to Memory</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-11T06:00:00-08:00">11 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>The PyTorch blog published <a href="https://pytorch.org/blog/meta-and-nvidia-accelerate-a-muse-spark-open-pretraining-workload-4x-on-vera-rubin-nvl72-with-torchtitan/" target="_blank" rel="noopener noreferrer">Meta and NVIDIA Accelerate a Muse Spark Open Pretraining Workload 4x on Vera Rubin NVL72 with TorchTitan</a> on December 10, 2026. The headline: a workload modeled on Muse Spark Open pretraining runs at up to 4x the per-GPU training throughput of an initial NVIDIA GB300 NVL72 baseline, measured on early-access Vera Rubin NVL72 systems at Meta. The split the post gives is 2x from co-optimizing TorchTitan on GB300, then another 2x on Vera Rubin.</p>
+<p>The prose is short. The two charts carry the detail, and the post links a draft TorchTitan pull request, <a href="https://github.com/pytorch/torchtitan/pull/6346" target="_blank" rel="noopener noreferrer">#6346</a>, whose release notes describe the benchmark recipes. Read together, they show a result built mostly from memory and parallelism choices, with one caveat that matters for anyone who wants to reuse it.</p>
+<h2>1. What the charts show</h2>
+<p>Both charts plot three bars, each with TFLOP/s per GPU and tokens/s per GPU, on 64 GPUs at 32K sequence length:</p>
+<ul>
+<li>MXFP8, Nov 16, GB300 NVL72, initial baseline: 827 TFLOP/s per GPU, 2,525 tokens/s per GPU.</li>
+<li>MXFP8, Nov 19, GB300 NVL72, co-optimized, 2.0x: 1,691 and 5,166.</li>
+<li>MXFP8, Nov 24, Vera Rubin NVL72, co-optimized, 3.9x: 3,194 and 9,754.</li>
+<li>BF16, same three points: 735 and 2,246; 1,267 and 3,869 (1.7x); 2,076 and 6,450 (2.9x).</li>
+</ul>
+<p>So the 4x in the title is the MXFP8 chart's 3.9x rounded up, and BF16 lands at 2.9x. The Rubin step on its own is 9,754 over 5,166, about 1.89x in MXFP8, and 6,450 over 3,869, about 1.67x in BF16 (my arithmetic). The post's "another 2x" fits MXFP8 better than BF16.</p>
+<p>Each update processes about 2.1M tokens, per the post. The release notes are more exact: 64 rows of 32,768 token slots, 2,097,152 tokens per update, with tokens/s counting padding.</p>
+<h2>2. Routing is not held constant</h2>
+<p>The post says it plainly: "This workload uses force-balanced expert routing in the optimized runs, and learned routing in the initial baseline." The charts label the Nov 16 bars "Learned routing" and the Nov 19 and Nov 24 bars "Force balanced".</p>
+<p>That matters for MoE training. With learned routing, some experts get more tokens than others, and expert-parallel ranks wait on the busiest one. Forced balanced routing removes that imbalance, so part of the 2.0x step from Nov 16 to Nov 19 comes from changing the workload, not only from faster software. The release notes go further: "It is a performance benchmark, not a training recipe", with forced round-robin routing and randomly initialized weights, and the PR says forced balanced routing "does not train a usable model". They also note that the PR baselines use the same forced routing as the candidates, unlike the blog's Nov 16 bar.</p>
+<h2>3. The layout moves from context parallelism to data parallelism</h2>
+<p>The chart labels give the parallel layout of each bar, and it changes every time:</p>
+<ul>
+<li>Nov 16: DP8, CP8, EP64.</li>
+<li>Nov 19: DP32, CP2, EP64.</li>
+<li>Nov 24, MXFP8: DP64, CP1, EP64.</li>
+</ul>
+<p>Expert parallelism stays at 64, across all GPUs. What changes is the split between FSDP data parallelism and context parallelism. The baseline spreads each 32K sequence over 8 GPUs. The Rubin MXFP8 run gives each GPU a whole sequence.</p>
+<p>Context parallelism is not free. The release notes describe K/V all-gather CP, where ranks exchange key and value shards for attention. Dropping CP from 8 to 1 removes most of that exchange, but only if the activations and optimizer state of a full 32K sequence fit on one GPU. Both charts label the Nov 24 Rubin bar DP64, CP1, EP64, BF16 included. The release notes, though, list the BF16 candidate as DP32 x CP2 at 6,498.03 tokens/s per GPU, so the BF16 chart bar and the BF16 candidate in the notes may not be the same configuration.</p>
+<p>The draft PR explains how the room was made, and it is mostly a dtype choice: "Moving only those two to BF16", meaning Adam moments and FSDP gradient reductions, "while master weights and gradients stay FP32, frees device memory". The Dist-MoE activation slot can then keep more MoE activations instead of recomputing them in backward: about 17 GiB in the baseline recipes, 70 GiB in the BF16 candidate, and 40 GiB per live slot with the staged expert pipeline in MXFP8. Attention regions and block inputs are offloaded to pinned host memory. MXFP8 also adds kernel work of its own: pre-norms that write the branch dtype, a post-expert norm fused into the Dist-MoE combine, and an MXFP8 LM head.</p>
+<p>The blog lists "Optimizer state offloading" to CPU memory over NVLink-C2C as the reason an 816B-parameter model fits on one rack. The release notes for the measured MXFP8 candidate say Adam moments stay on the GPU. I read the offload line as a capability of the stack rather than a setting in these runs, but the post does not say which.</p>
+<h2>4. How the runs were measured</h2>
+<p>The release notes are candid about measurement. Candidates average updates 71 to 90 of 100 on rank 0. Baselines use updates 13 to 22, timed over the longest synchronized rank-local window. Each configuration ran once. The MXFP8 candidate ranged from 9,585 to 9,878 tokens/s per GPU across those updates. The blog's software table pins the candidates to TorchTitan #6252, while the release notes say the MXFP8 CP1 result also needs #6352, #6369, #6371 and Dist-MoE PR #18. The recipes are in draft PRs, and the post says the benchmark recipes "will soon be upstreamed".</p>
+<p>One more mismatch: the draft PR text reports 6,498.03 tokens/s per GPU for its BF16 candidate, while the BF16 chart shows 6,450 on Vera Rubin. The MXFP8 numbers match exactly (9,754.42 and 3,193.72). I would treat the BF16 Rubin bar as a different run from the one in the PR text.</p>
+<h2>5. The kernel microbenchmarks isolate the hardware</h2>
+<p>The post also reports Dist-MoE microbenchmarks with expert width 6,144, balanced routing and 2,048 tokens per GPU. On the training benchmark with 64 GPUs, BF16 goes from 1,295 to 2,370 TFLOP/s per GPU (1.83x) and MXFP8 Mega from 2,062 to 3,736 (1.81x). On the inference benchmark with 16 GPUs, the speedups are 1.75x BF16, 1.64x MXFP8 Mega and 1.43x NVFP4 Mega.</p>
+<p>Those are the closest thing here to a hardware-only comparison, and they sit well below 3.9x. The modeled HBM bandwidth in the training table rises from 0.835 to 1.528 TB/s for BF16, about 1.83x (my arithmetic), in step with the TFLOP/s gain.</p>
+<h2>6. Hardware context the post gives</h2>
+<p>NVLink 6 connects 72 Rubin GPUs and 36 Vera CPUs in one domain, with 3.6 TB/s per GPU and 260 TB/s per rack, which the post credits with keeping expert dispatch off the critical path. NVLink-C2C between each Vera CPU and its GPUs has higher throughput than on GB300. The results are single-rack; beyond one rack the post points to ConnectX-9 SuperNICs over Quantum-X800 InfiniBand or Spectrum-X Ethernet.</p>
+<h2>My take</h2>
+<p>This is a useful post, but I would quote it as "3.9x in MXFP8 against an initial GB300 baseline with learned routing", not as a 4x hardware gain. My reading of the three bars:</p>
+<ul>
+<li>The software step on GB300 mixes real engineering with a routing change. I cannot separate the two from what is published, and neither can anyone else without a learned-routing run of the co-optimized stack.</li>
+<li>The most visible change across the bars is the layout. Going from CP8 to CP1 looks like a memory story: the draft PR credits BF16 optimizer state with freeing device memory, and the recipes pair it with larger activation slots and host offload.</li>
+<li>The microbenchmarks, at about 1.8x, are the fairest read on the hardware generation for this MoE kernel.</li>
+</ul>
+<p>For my own training runs, the lesson is to log the parallel layout and the routing mode next to every throughput number. A jump from DP8, CP8 to DP64, CP1 changes what the GPUs spend time on, and a forced-routing benchmark tells you about kernels and memory, not about convergence. Before adopting BF16 Adam moments for speed, I would want a longer run than 100 updates with real weights and learned routing, checking loss against FP32 state.</p>
+<h2>Sources</h2>
+<ul>
+<li>PyTorch Blog, <a href="https://pytorch.org/blog/meta-and-nvidia-accelerate-a-muse-spark-open-pretraining-workload-4x-on-vera-rubin-nvl72-with-torchtitan/" target="_blank" rel="noopener noreferrer">Meta and NVIDIA Accelerate a Muse Spark Open Pretraining Workload 4x on Vera Rubin NVL72 with TorchTitan</a>, Dec 10, 2026 (including the MXFP8 and BF16 performance charts)</li>
+<li>TorchTitan, <a href="https://github.com/pytorch/torchtitan/pull/6346" target="_blank" rel="noopener noreferrer">draft PR #6346: Add 64-GPU benchmarks with BF16 Adam moments and reductions</a></li>
+<li>TorchTitan, <a href="https://raw.githubusercontent.com/pytorch/torchtitan/refs/pull/6346/head/docs/muse-spark-bf16-state-64gpu-release/README.md" target="_blank" rel="noopener noreferrer">release notes for the 64-GPU BF16 optimizer state benchmark (PR #6346 branch)</a></li>
+<li>TorchTitan, <a href="https://github.com/pytorch/torchtitan" target="_blank" rel="noopener noreferrer">GitHub repository</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
