@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kimi K3.1 Pro on Vera Rubin NVL72: Where the 8x Over GB300 Comes From, Layout by Layout — Anpoo Sivanadi</title>
+  <meta name="description" content="The vLLM blog published Optimizing Kimi K3.1 Pro on NVIDIA Vera Rubin: Up to 8x the Throughput of GB300 on December 10, 2026, written by NVIDIA, Inferact and the vLLM team." />
+  <link rel="canonical" href="https://asivanadi0.github.io/kimi-k3-1-pro-vera-rubin-dwdp-hbm-kv-pool.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Kimi K3.1 Pro on Vera Rubin NVL72: Where the 8x Over GB300 Comes From, Layout by Layout — Anpoo Sivanadi" />
+  <meta property="og:description" content="The vLLM blog published Optimizing Kimi K3.1 Pro on NVIDIA Vera Rubin: Up to 8x the Throughput of GB300 on December 10, 2026, written by NVIDIA, Inferact and the vLLM team." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/kimi-k3-1-pro-vera-rubin-dwdp-hbm-kv-pool.html" />
+  <meta property="article:published_time" content="2026-12-10T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Kimi K3.1 Pro on Vera Rubin NVL72: Where the 8x Over GB300 Comes From, Layout by Layout</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-10T18:00:00-08:00">10 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>The vLLM blog published <a href="https://blog.vllm.ai/blog/2026-12-10-kimi-k31-pro-vera-rubin" target="_blank" rel="noopener noreferrer">Optimizing Kimi K3.1 Pro on NVIDIA Vera Rubin: Up to 8x the Throughput of GB300</a> on December 10, 2026, written by NVIDIA, Inferact and the vLLM team. The headline: on SemiAnalysis AgentX, vLLM with Dynamo on Vera Rubin NVL72 serves Kimi K3.1 Pro at up to 8.08x the throughput per GPU of GB300 NVL72 at the same interactivity, which is 103.5K tokens/s per GPU at 238 tokens/s per user. Peak throughput is 175.8K tokens/s per GPU, and a single request runs at 885 tokens/s per user.</p>
+<p>Working backward, the GB300 point at that interactivity is about 12.8K tokens/s per GPU (my arithmetic, 103.5K divided by 8.08). The post breaks the gain into parts you can reason about, and most are about memory placement rather than raw FLOPS.</p>
+<h2>1. The model sets the problem</h2>
+<p>Kimi K3.1 Pro is a 2.78T-parameter MoE with about 105B active parameters per token. Its 93 layers mix Kimi Delta Attention (KDA, a linear attention) and sparse attention at about 3:1. Two numbers drive almost every decision in the post:</p>
+<ul>
+<li>Routed experts take about 180 GiB per GPU in an 8-way expert-parallel layout.</li>
+<li>The dense, non-expert weights are 68 GiB, and plain data parallelism puts a full copy on every GPU.</li>
+</ul>
+<p>Together that is about 248 GiB per GPU before any KV cache (my arithmetic), which is why plain DEP8 runs out of memory at load. The rest of the post is mostly about not paying for that 68 GiB eight or sixteen times.</p>
+<h2>2. Prefill: DEP plus DWDP, or TP8 plus DCP8</h2>
+<p>At high load, DEP prefill (data parallel attention plus expert parallel MoE) is about 1.5x faster than TP8 + DCP8 for the same 8K new tokens per GPU. Each GPU gets whole requests, so the dense layers need no collectives. DEP has two costs: memory, and lockstep, since all ranks synchronize at every MoE layer and the slowest rank sets the pace.</p>
+<p>The memory fix is Distributed Weight Data Parallelism, which came from <a href="https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html" target="_blank" rel="noopener noreferrer">TensorRT LLM</a>. Each GPU keeps a shard of the dense weights and fetches the rest from peers over NVLink, two layers ahead. Routed experts stay on expert parallelism because copying them would move too much data per layer. It fits Rubin because all 72 GPUs share one NVLink domain and prefill chunks are long enough to hide the copies.</p>
+<p>What DWDP buys, per the post:</p>
+<ul>
+<li>DEP fits on 8 GPUs instead of 16, so prefill capacity grows in steps of 8 GPUs and fewer ranks wait on each other.</li>
+<li>On DEP16, KV cache per GPU goes from 71 to 129 GiB, freeing 58 GiB of HBM per prefill GPU.</li>
+</ul>
+<p>The best layout changes with load. At mid concurrency, two DEP8 + DWDP8 groups beat one DEP16 group because less time goes to waiting for the slowest rank. At max throughput, KV capacity binds, so DEP16 + DWDP16 wins. At low concurrency, TP8 + DCP8 splits each prompt across 8 GPUs and gives lower TTFT than DEP.</p>
+<h2>3. Decode: two layouts with a crossover near 1.5 requests per GPU</h2>
+<p>Below about 1.5 requests per GPU, TP16 + DCP16 is fastest. Each GPU reads 1/16 of the weights and of each request's context per step. At 1/4 request per GPU or less, it is 2 to 3.5x faster than the DP layouts.</p>
+<p>Above that, the hybrid DP8 x (TP4 + DCP4) with EP32 wins. The details here are worth slowing down for:</p>
+<ul>
+<li>The DP layouts stay flat at 13 to 16 ms per step up to 4 requests per GPU, because lockstep ranks read all their experts no matter how many rows they hold.</li>
+<li>EP32 reads half the expert bytes of EP16, 44.6 vs 89.1 GiB per GPU, so it is 2 ms faster from 2 to 16 requests per GPU and fits 36 requests per GPU instead of 26.</li>
+<li>Pure DEP16 and DEP32 run within 1 to 2 ms of the hybrids, but each GPU keeps the full 68 GiB of non-expert weights. Sharing them across 4 GPUs leaves 51 GiB more KV per GPU, reads 4x fewer dense bytes per step, and cuts lockstep ranks per engine from 32 to 8.</li>
+</ul>
+<p>That flat 13 to 16 ms region says it plainly: decode on a big MoE is weight streaming until the batch is big enough to amortize it.</p>
+<h2>4. Balancing ranks that move in lockstep</h2>
+<p>Token counts per prefill rank were already nearly equal, busiest over mean within 1.10. Attention work was not, because prompts range from a few thousand new tokens to tens of thousands and cached context varies. The post balances at two levels:</p>
+<ul>
+<li>Context-aware routing in the Dynamo router picks the prefill instance and DP rank together, estimating finish time from uncached tokens, attention cost over cached context and queued work. At C512 on matched nodes: +7% throughput, P90 TTFT down 13%, P99 TTFT down 45%.</li>
+<li>A per-step time budget in the vLLM scheduler caps each rank's step by estimated time rather than token count and schedules long prompts last. In an A/B on DEP16, the share of each step spent waiting for the busiest rank fell from 30.0% to 24.5%, and prefill throughput rose 10 to 14%.</li>
+</ul>
+<p>Lockstep straggler cost shows up first in the tail, so the P99 number is the one I would watch.</p>
+<h2>5. Idle HBM as KV store</h2>
+<p>At the max-throughput point the limit is KV store capacity, not compute. Agentic sessions sit idle between turns with contexts often over 100K tokens, and once the store overflows, every evicted session comes back as a long re-prefill.</p>
+<p>Cached context lives in one global Mooncake pool over the host DRAM of every tray, reachable by any prefill rank over RDMA. The team extended its <a href="https://juntian777.github.io/optimize-vllm/m31f-hbm-pool/" target="_blank" rel="noopener noreferrer">HBM KV pool</a> so each prefill and decode GPU lends HBM it does not need to the same pool. At C2176 that adds 2,752 GiB (42 GiB per prefill GPU, 44 GiB per decode GPU), 15% on top of 17,824 GiB of host DRAM, and the measured hour held prefix-cache hit rate at 95.5%.</p>
+<h2>6. Kernels that know about two dies</h2>
+<p>Low latency: starting from vLLM's specialized decode backend (one CUDA graph of PDL-chained CuTe DSL kernels), the team retuned dispatch tables for Rubin's SM count, replaced whole-kernel waits with fine-grained signals, fused the KDA projection and recurrence into one kernel, and did the cross-GPU top-k merge as a single NVLink multicast. Result: the decode step is 1.57x faster at batch 1 and 3.2x faster at batch 10.</p>
+<p>High throughput: building on FlashInfer's MegaMoE persistent kernel, they swapped NVSHMEM for a symmetric-memory arena, made the per-step expert-size exchange 32x smaller, and folded the input norm into combine, with bit-identical outputs. The MoE layer runs 1.8x faster at EP16 and 2.8x faster at EP32. KDA decode became one persistent kernel per SM looping over request and head pairs, taking a layer from 162.3 to 42.7 microseconds, 3.8x.</p>
+<p>The detail I would underline: each Rubin GPU has two dies, and HBM reads from the local die run at about 18 TB/s versus 13 TB/s when weights are striped across both. That is about 38% more bandwidth for local reads (my arithmetic). Placing each expert's weights on one die and running its tiles only on that die's SMs cut MoE kernel time by 16 to 18% at EP16 decode sizes.</p>
+<h2>My take</h2>
+<p>The 8.08x is a real measurement on a third-party benchmark, but it is not a hardware ratio. It combines a newer rack with a lot of software that was tuned on that rack, and some of it, like DPLB and the HBM KV pool, is not Rubin-specific and could plausibly help GB300 too. The GB300 line in the InferenceX chart is also vLLM with Dynamo, so the comparison is fair as far as it goes, but I would not read 8x as what Rubin gives you on day one with a stock config.</p>
+<p>What I would take into my own capacity planning:</p>
+<ul>
+<li>Plan for several layouts, not one. The crossover near 1.5 requests per GPU and the DEP8 vs DEP16 flip mean the best config depends on load, so an autoscaler that only adds replicas leaves throughput on the table.</li>
+<li>Count non-expert weights per GPU. The 68 GiB copy is what DWDP and the hybrid decode layout attack, and it is easy to miss when people only quote active parameters.</li>
+<li>Treat spare HBM as storage. If your agent traffic has long idle sessions, KV store size, not FLOPS, sets your ceiling, and HBM your serving does not need is the cheapest extra capacity you have.</li>
+<li>Die locality is now a first-order placement question. An 18 vs 13 TB/s gap inside one GPU package is big enough that schedulers and kernel authors both need to know which die holds which weights.</li>
+</ul>
+<p>Limits: these are the authors' own numbers, many optimizations are described without code links in the post, and the headline depends on AgentX traces with long, cache-friendly sessions. I would want to see the same breakdown on shorter, less cacheable traffic before assuming the HBM pool and prefix-cache hit rate carry over. The <a href="https://inferencex.semianalysis.com/infx/inference/kimi-k31-pro?g_model=Kimi-K3.1-Pro&amp;g_engine=vllm&amp;i_seq=agentic-traces" target="_blank" rel="noopener noreferrer">InferenceX page</a> is the place to check the curves yourself.</p>
+<h2>Sources</h2>
+<ul>
+<li>vLLM Blog, <a href="https://blog.vllm.ai/blog/2026-12-10-kimi-k31-pro-vera-rubin" target="_blank" rel="noopener noreferrer">Optimizing Kimi K3.1 Pro on NVIDIA Vera Rubin: Up to 8x the Throughput of GB300</a>, Dec 10, 2026</li>
+<li>SemiAnalysis, <a href="https://inferencex.semianalysis.com/infx/inference/kimi-k31-pro?g_model=Kimi-K3.1-Pro&amp;g_engine=vllm&amp;i_seq=agentic-traces" target="_blank" rel="noopener noreferrer">InferenceX: Kimi K3.1 Pro, vLLM, agentic traces</a></li>
+<li>TensorRT LLM, <a href="https://nvidia.github.io/TensorRT-LLM/latest/blogs/tech_blog/blog19_DWDP_Distributed_Weight_Data_Parallelism_for_High_Performance_LLM_Inference_on_NVL72.html" target="_blank" rel="noopener noreferrer">DWDP: Distributed Weight Data Parallelism on NVL72</a></li>
+<li><a href="https://juntian777.github.io/optimize-vllm/m31f-hbm-pool/" target="_blank" rel="noopener noreferrer">HBM KV pool write-up (MiniMax M3.1 Flash)</a></li>
+<li>vLLM, <a href="https://github.com/vllm-project/vllm" target="_blank" rel="noopener noreferrer">GitHub repository</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
