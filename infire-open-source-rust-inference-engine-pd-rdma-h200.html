@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Infire Goes Open Source: Reading Cloudflare's Rust Inference Engine for Its PD Transfer Contract, Not Its Benchmark — Anpoo Sivanadi</title>
+  <meta name="description" content="On December 11, 2026, Cloudflare published Open-sourcing Infire: Lessons from building an inference engine in Rust and put the code at cloudflareresearch/infire under Apache 2.0." />
+  <link rel="canonical" href="https://asivanadi0.github.io/infire-open-source-rust-inference-engine-pd-rdma-h200.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Infire Goes Open Source: Reading Cloudflare's Rust Inference Engine for Its PD Transfer Contract, Not Its Benchmark — Anpoo Sivanadi" />
+  <meta property="og:description" content="On December 11, 2026, Cloudflare published Open-sourcing Infire: Lessons from building an inference engine in Rust and put the code at cloudflareresearch/infire under Apache 2.0." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/infire-open-source-rust-inference-engine-pd-rdma-h200.html" />
+  <meta property="article:published_time" content="2026-12-12T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Infire Goes Open Source: Reading Cloudflare's Rust Inference Engine for Its PD Transfer Contract, Not Its Benchmark</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-12T06:00:00-08:00">12 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On December 11, 2026, Cloudflare published <a href="https://blog.cloudflare.com/open-sourcing-infire/" target="_blank" rel="noopener noreferrer">Open-sourcing Infire: Lessons from building an inference engine in Rust</a> and put the code at <a href="https://github.com/cloudflareresearch/infire" target="_blank" rel="noopener noreferrer">cloudflareresearch/infire</a> under Apache 2.0. Infire is the engine Cloudflare introduced last year. It is written in Rust with CUDA kernels, and it now supports Llama 3.1, experimental Llama 4 and Kimi K2 text models, tensor and pipeline parallelism, and disaggregated prefill/decode over RDMA.</p>
+<p>The framing is unusual for a launch. Cloudflare says Infire is "a generation behind" other popular engines in model and feature support, calls it a reference implementation rather than production-ready, and says it does not currently plan to use it for new model deployments. So the useful question is not whether to switch engines. It is what the code and the post teach about building one, and the disaggregated serving section is where that lives.</p>
+<h2>1. What is in the release</h2>
+<p>From the post and the repository README:</p>
+<ul>
+<li>Language and build: Rust, CUDA kernels, CUDA toolkit 13.0 or newer, an NVIDIA GPU and driver. No weights are included.</li>
+<li>Models: Llama 3.1, experimental Llama 4, and Kimi K2 text models. The post describes implementing Llama 4 Scout first, then Kimi K2.5, with Kimi K2.7 Code mostly a matter of loading weights because the architectures are compatible.</li>
+<li>Serving: OpenAI-compatible chat and completion endpoints, tensor and pipeline parallelism, and a disaggregated mode behind a disagg-pd feature.</li>
+<li>Python: bindings for Python 3.13 or newer, including a polling API where each poll() runs the next step in the Rust executor. The README notes the Python API takes raw text and does not apply a chat template.</li>
+</ul>
+<p>One detail I liked: for Kimi K2.5 the hard part was not loading weights but the architecture differences from Llama 4 Scout. Kimi picks several routed experts per token instead of one, and it uses Multi-head Latent Attention, which caches a compact latent KV vector and a positional key per token instead of full keys and values per head. That second point matters for everything in section 3.</p>
+<h2>2. The benchmark, and why I would not lean on it</h2>
+<p>The post says that on Kimi K2.7 Code, on 8x H200 machines in an isolated environment similar to production, using Workers AI's internal benchmarks and focusing on higher concurrency, Infire reached up to about 44% faster prefill and about 14% faster decode than SGLang 0.5.18. Lower time to first token follows from the faster prefill.</p>
+<p>Three caveats:</p>
+<ul>
+<li>The comparison point is SGLang 0.5.18. SGLang v1.0.0 was tagged on December 4, 2026, so the baseline is several releases old.</li>
+<li>The curves are images, and the text gives only "up to" numbers. Concurrency levels, prompt and output lengths, and quantization settings are not stated in the text.</li>
+<li>The authors also say they guided AI agents to tune the GPU kernels for this model. That is a fine way to build kernels, but it means the gap reflects model-specific tuning on one engine, not a general property of Rust.</li>
+</ul>
+<p>I read this as "a small team can match a mainstream engine on one model if it tunes hard enough," which is a useful data point and not a reason to migrate.</p>
+<h2>3. The disaggregated design is the real content</h2>
+<p>The layout is three processes: a router (infire-server-router), a prefill server (infire-server with --execution-mode=prefill) and a decode server. Prefill runs on a dedicated 8x H200 machine at TP4 / PP2, decode on another at TP8 / PP1. Both need RDMA-capable NICs. The router can run anywhere.</p>
+<p>The request flow, as the post describes it:</p>
+<ol>
+<li>The router assigns a request ID, supplies a sampling seed if the client did not, and sends the request to both servers.</li>
+<li>Prefill tokenizes, fills the KV cache and samples the first token, y0.</li>
+<li>In parallel, decode tokenizes the same input on its own, works out how many pages the prompt needs, and sends prefill a destination over HTTP: a PUT to /prefills/&lt;request-id&gt;/destination with prompt token count, a sha256 digest of the token IDs, the cache layout, and per-rank physical page addresses for the Mooncake endpoint.</li>
+<li>Before writing, prefill compares token counts and the digest of token IDs in order, and checks that the destination layout is compatible.</li>
+<li>Prefill writes the KV cache over RDMA with Mooncake's Transfer Engine, GPU memory to GPU memory without staging in CPU memory, then frees its pages and returns a receipt with the first token.</li>
+<li>Decode emits y0 and continues from y1.</li>
+</ol>
+<p>Two design choices stand out. First, decode tokenizes independently and the digest check makes a tokenizer or template mismatch between the two sides fail before any bytes move, instead of producing a silently wrong cache. Second, the destination is pushed from decode to prefill, so decode owns the allocation and prefill only ever writes into pages it was handed for that request ID. Anyone who read the SGLang PD disclosure in October, which I wrote about in <a href="https://asivanadi0.github.io/sglang-pd-kv-cache-exposure.html" target="_blank" rel="noopener noreferrer">When Is a KV Cache Page Actually Free?</a>, will look for what happens on abort. The post covers one case: if no destination arrives, prefill keeps the completed cache for up to 300 seconds before releasing it. It does not describe what decode does with reserved pages if prefill dies mid-transfer, and that is what I would read in the code first.</p>
+<h2>4. The page size, worked by hand</h2>
+<p>The example destination layout is for architecture kimi_k2 with cache_dtype fp8_e4m3, 64 tokens per page, 61 layers, a row width of 576 at 576 bytes, and page_bytes of 2,248,704, at tensor parallel size 8.</p>
+<p>The numbers line up exactly. 64 tokens times 576 bytes times 61 layers is 2,248,704 bytes (my arithmetic). The example receipt reports 17,989,632 transferred bytes for a 2-token prompt, which is eight pages, one per rank (my arithmetic, 8 times 2,248,704). So in this layout every decode rank receives a full 576-byte row per token per layer.</p>
+<p>The post's sizing figures follow from the same shape. A BF16 cache for Kimi K2.7 Code is about 4.50 GB at 8k prompt tokens and 144 GB at 256k across 8 H200s. That works if "8k" means 8,000 tokens and each of the eight ranks holds a full row: 576 elements times 2 bytes times 61 layers times 8 ranks is 562,176 bytes per token, which gives about 4.50 GB and about 144 GB (my arithmetic). Over eight 400 Gb/s InfiniBand links fully used, the post gives ideal times of 11.2 ms and 360 ms. Infire's disaggregation supports FP8 only, which halves both, to about 2.25 GB and 72 GB, or roughly 5.6 ms and 180 ms ideal (my arithmetic).</p>
+<p>Here is the question I would ask. An MLA latent is shared across attention heads, so under tensor parallelism I would expect the eight per-rank rows to be the same data. If that is true, the wire carries eight copies, and a 256k FP8 prompt moves 72 GB where the unique cache is about 9 GB (my arithmetic, 256,000 tokens times 35,136 bytes). The post does not say whether the rows are identical, so I am flagging it as my inference, not a finding. If they are, sending once and fanning out over NVLink on the decode node is the obvious next experiment.</p>
+<h2>5. Operational notes from the post</h2>
+<ul>
+<li>No application-layer authentication between prefill and decode. Cloudflare says to keep both on a private network. Treat the destination endpoint as a write primitive into GPU memory.</li>
+<li>FP8 only for disaggregated transfers.</li>
+<li>Each server process advertises one Mooncake IP:port endpoint. Mooncake is written in C++; Cloudflare wrote Rust bindings, which the post links on docs.rs as mooncake-rs.</li>
+<li>Cloudflare says Workers AI's move to disaggregated serving cut p90 time per token by roughly 3x. That is the production fleet, and the post does not say Infire was the engine there, so I read it as evidence for PD in general, not for this engine.</li>
+</ul>
+<h2>My take</h2>
+<p>I would not deploy Infire, and Cloudflare is not asking anyone to. Kimi K3.1 Pro weights landed while they were writing, and the post says it grows from 1T to 2.8T parameters, changes attention, and uses different data types. Their conclusion, that keeping a private engine current costs more than it returns while SGLang and vLLM have large contributor communities, matches what I see.</p>
+<p>What I would take from it:</p>
+<ul>
+<li>The destination handshake is a clean contract: decode owns pages, prefill verifies a token digest and a layout before any RDMA write. I would copy that check into any PD stack I run.</li>
+<li>The page math is small enough to verify by hand, and it raises a real question about replicated MLA rows on the wire. I would measure transferred bytes per prompt token on my own PD setup before assuming the link is sized right.</li>
+<li>The abort path is undocumented in the post. Before trusting it with multi-tenant traffic, I would read how decode reclaims reserved pages after a failed transfer.</li>
+</ul>
+<h2>Sources</h2>
+<ul>
+<li>Cloudflare Blog, <a href="https://blog.cloudflare.com/open-sourcing-infire/" target="_blank" rel="noopener noreferrer">Open-sourcing Infire: Lessons from building an inference engine in Rust</a>, Dec 11, 2026</li>
+<li>GitHub, <a href="https://github.com/cloudflareresearch/infire" target="_blank" rel="noopener noreferrer">cloudflareresearch/infire</a> (README and Apache 2.0 license)</li>
+<li>GitHub, <a href="https://github.com/kvcache-ai/Mooncake" target="_blank" rel="noopener noreferrer">kvcache-ai/Mooncake</a></li>
+<li>docs.rs, <a href="https://docs.rs/mooncake-rs/" target="_blank" rel="noopener noreferrer">mooncake-rs</a></li>
+<li>GitHub, <a href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">SGLang v1.0.0 release</a></li>
+<li>My earlier post, <a href="https://asivanadi0.github.io/sglang-pd-kv-cache-exposure.html" target="_blank" rel="noopener noreferrer">When Is a KV Cache Page Actually Free? Reading the SGLang and Cloudflare PD Disclosure</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
