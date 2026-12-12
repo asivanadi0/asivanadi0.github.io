@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ReWiND on MI355X: Speculative Decoding at 4M Tokens With Drafters Trained at 16K, and What the Numbers Leave Out — Anpoo Sivanadi</title>
+  <meta name="description" content="AMD published ReWiND: Speculative Decoding at 4M Tokens with Existing Short-Context Drafters on a Single AMD Instinct MI355X Node on the ROCm blog on December 11, 2026." />
+  <link rel="canonical" href="https://asivanadi0.github.io/rewind-long-context-speculative-decoding-4m-mi355x.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="ReWiND on MI355X: Speculative Decoding at 4M Tokens With Drafters Trained at 16K, and What the Numbers Leave Out — Anpoo Sivanadi" />
+  <meta property="og:description" content="AMD published ReWiND: Speculative Decoding at 4M Tokens with Existing Short-Context Drafters on a Single AMD Instinct MI355X Node on the ROCm blog on December 11, 2026." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/rewind-long-context-speculative-decoding-4m-mi355x.html" />
+  <meta property="article:published_time" content="2026-12-11T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>ReWiND on MI355X: Speculative Decoding at 4M Tokens With Drafters Trained at 16K, and What the Numbers Leave Out</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-11T18:00:00-08:00">11 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>AMD published <a href="https://rocm.blogs.amd.com/artificial-intelligence/rewind-spec-dec/README.html" target="_blank" rel="noopener noreferrer">ReWiND: Speculative Decoding at 4M Tokens with Existing Short-Context Drafters on a Single AMD Instinct MI355X Node</a> on the ROCm blog on December 11, 2026. It is the systems write-up of an October paper, <a href="https://arxiv.org/abs/2610.20865" target="_blank" rel="noopener noreferrer">Long-Context Drafting Does Not Require Long-Context Drafters</a>. The headline: Kimi-K3 decodes up to 2.60x faster than target-only decoding at 4M tokens of context, on one node of eight MI355X GPUs with tensor parallelism 8, using two released DSpark drafters that were trained at 16,384 and 4,096 tokens and were never retrained.</p>
+<p>Speculative decoding at long context is a problem I care about, because it is where the usual drafter quietly stops helping. This post has a clean table, a clear ablation, and a few caveats worth reading before anyone turns it on.</p>
+<h2>1. Why drafters break at long context</h2>
+<p>The post names two failure modes.</p>
+<ul>
+<li>Cost. A drafter that attends over the full prefix does K sequential reads of a KV cache of length N every round, while the target verification reads it once. At millions of tokens, the cheap drafter becomes a second long-context decoder.</li>
+<li>Position. Many released drafters use RoPE with a finite position table. Once the absolute position passes the end of that table, the drafter evaluates positions it has never seen, and acceptance collapses.</li>
+</ul>
+<p>Both failures are silent. Verification still protects the output, so a broken drafter just looks like a system that stopped getting faster. On Kimi-K3 at 4M tokens, the two unmodified drafters run at 40% and 6% of target-only speed.</p>
+<h2>2. The method is two small changes</h2>
+<p>ReWiND keeps the target full-context and changes only the drafter, with no weight updates:</p>
+<ul>
+<li>Windowing. The drafter attends over the most recent W positions of its own KV cache. In the Kimi-K3 runs, W is 4,096 and K is 3.</li>
+<li>Rotary index re-basing. RoPE attention scores depend only on the distance between query and key, so ReWiND subtracts a running offset from every position the drafter sees. When the window reaches the end of the table, it rotates the cached window keys back to the start in one step.</li>
+</ul>
+<p>The argument for why a 4,096-token window is enough: DSpark and EAGLE drafters are target-conditioned. They read hidden states the target computed over the whole prefix, so distant context reaches the drafter through those features even though its own attention is local.</p>
+<p>The table boundary is 1,048,576 positions. With W of 4,096, a shift happens once every 1,044,480 generated tokens (my arithmetic, from the post's P_max minus W), which the post puts at about 0.4% extra rotary work. One requirement falls out of the in-place rotation: the draft KV cache must stay unquantized, even when the target uses an FP8 KV cache. Since the draft cache is bounded by the window, that should cost little memory.</p>
+<h2>3. The 4M-token table, in absolute numbers</h2>
+<p>The headline sweep uses PG19 book text, an FP8 KV cache, a 4,194,304-token engine, greedy decoding, batch size 1 and five samples per length, served with vLLM v0.34.0 plus the ReWiND patch.</p>
+<ul>
+<li>8k: target-only 47.5 tokens/s. Inferact ReWiND 2.05x (MAL 2.67), unwindowed 1.91x. RadixArk ReWiND 1.94x (MAL 2.48), unwindowed 1.94x.</li>
+<li>128k: target 46.2. Inferact 2.22x vs 1.20x. RadixArk 1.78x vs 1.22x.</li>
+<li>1M: target 41.9. Inferact 1.96x vs 0.66x. RadixArk 1.60x vs 0.30x.</li>
+<li>2M: target 37.8. Inferact 2.20x vs 0.52x. RadixArk 1.88x vs 0.13x.</li>
+<li>4M: target 32.0. Inferact 2.60x (MAL 3.73) vs 0.40x. RadixArk 1.87x (MAL 2.65) vs 0.06x.</li>
+</ul>
+<p>Multipliers hide the base, so I converted them. Target-only decoding drops from 47.5 to 32.0 tokens/s between 8k and 4M, about 33% slower (my arithmetic). Inferact with ReWiND goes from about 97 tokens/s at 8k to about 83 tokens/s at 4M, so it keeps about 85% of its short-context speed (my arithmetic). The unwindowed Inferact drafter at 4M lands near 12.8 tokens/s, and unwindowed RadixArk near 1.9 tokens/s (my arithmetic). That last number is the one to remember: a drafter left alone at 4M makes decoding roughly 17 times slower than not using it at all (my arithmetic, 1 over 0.06).</p>
+<p>The 2.60x is partly a product of the target getting slower. With K of 3, MAL tops out at 4, and Inferact reaches 3.73 at 4M versus 2.67 at 8k. I do not know why acceptance rises that much on long PG19 continuations, and the post does not explain it. A single corpus at batch size 1 with five samples is a thin base for the exact multiple. The post itself adds one more data point: on BEAM-10M long conversations, both ReWiND drafters run at 2.02x at 4M tokens.</p>
+<h2>4. The ablation shows each half earns its place</h2>
+<p>A separate sweep up to 2M tokens with a bf16 KV cache isolates the two parts. The post warns that these numbers should not be compared directly with the FP8 sweep.</p>
+<ul>
+<li>ReWiND: Inferact goes from 2.51x at 8k to 2.25x at 2M, keeping 90% of its short-context speedup. RadixArk goes from 1.75x to 2.08x; the post attributes the value above 100% to a low 8k measurement.</li>
+<li>No window: at 2M, Inferact falls to 0.56x and RadixArk to 0.14x.</li>
+<li>Window without re-basing: works until the rotary table ends, then MAL drops to about 1.1.</li>
+</ul>
+<p>The post also checks re-basing against other ways to keep positions valid, with Inferact at 2M. MAL is 3.22 for re-basing, 3.15 for an extended RoPE table and 3.07 for cache-relative positions, against 1.14 for windowed-only. The difference is cost: cache-relative positions add about 10% to drafter time in their implementation, re-basing about 1%.</p>
+<h2>5. Other targets, and native MTP</h2>
+<ul>
+<li>Qwen2.5-7B-Instruct-1M with an EAGLE-3 head: windowed MAL stays between 1.61 and 1.81 from 2k to 512k, and keeps 122% of its 2k speedup at 512k. The unwindowed drafter keeps 91%.</li>
+<li>MiniMax-M3 with EAGLE-3.1: harder, because block-sparse attention keeps the target fast at long context. The windowed arm still runs at 2.08x to 2.62x from 4k to 1M and keeps 111% of its 4k speedup, versus 74% unwindowed.</li>
+<li>Qwen3.5-35B-A3B at 248k: the public EAGLE-3 drafter as shipped falls to 1.09x. Windowed, it reaches 3.05x. Native MTP reaches 2.87x, Windowed-MTP 3.33x, MagicDec 1.40x.</li>
+</ul>
+<p>The comparison is fair to the alternatives. Windowed-MTP wins because the provider-trained MTP head is a stronger drafter, already at 8k. The post's own conclusion: if the target ships a strong native head, use it, and if it does not, which includes Kimi-K3, a windowed external drafter is the option.</p>
+<h2>6. Reproduction and what to check</h2>
+<p>The configuration is plain vLLM speculative config: method dspark, three speculative tokens, draft_mode win_rebasing, draft_window 4096, and kv_cache_dtype auto for the draft cache, with prefix caching disabled and an FP8 target KV cache. The patch is pinned to the vllm/vllm-openai-rocm v0.34.0 image.</p>
+<p>Two things I would flag before planning around it:</p>
+<ul>
+<li>The post links the code at AMD-AGI/ReWiND on GitHub. When I checked on the evening of December 11, that repository returned 404, so the patch was not yet public to me.</li>
+<li>vLLM 0.35 is already out, and the patch targets 0.34.0.</li>
+</ul>
+<h2>My take</h2>
+<p>ReWiND is the kind of result I like: a small inference-time change, with an ablation that shows why both pieces are needed, and an honest comparison against native MTP. The paper abstract states the real claim well, that the point is the flatness, not the multiple, and that the gain holds only while the speculative cost per emitted token stays below the target-only cost.</p>
+<p>What I would not take from it:</p>
+<ul>
+<li>Batch size 1 is the best case for speculative decoding. A serving fleet at real concurrency spends verification compute that batch 1 leaves idle, so I would expect the 2x region to shrink with load, and the post does not measure that.</li>
+<li>The RULER result, all 120 prompts answered exactly as the target does, follows from greedy verification itself. It shows correctness is preserved, not that the drafter retrieved the needle. MAL on those prompts would say more.</li>
+<li>The 2.60x leans on one corpus where acceptance climbs to 3.73 of a possible 4.</li>
+</ul>
+<p>What I would take from it: if you serve million-token contexts with an external drafter today, log decode speedup by context length. If it falls toward 1x past the drafter's training length, windowing plus re-basing is cheap to try, needs no retraining, and keeps the output rule intact. I would test it on my own traffic at batch sizes 1, 8 and 32 before turning it on by default.</p>
+<h2>Sources</h2>
+<ul>
+<li>ROCm Blogs, <a href="https://rocm.blogs.amd.com/artificial-intelligence/rewind-spec-dec/README.html" target="_blank" rel="noopener noreferrer">ReWiND: Speculative Decoding at 4M Tokens with Existing Short-Context Drafters on a Single AMD Instinct MI355X Node</a>, Dec 11, 2026</li>
+<li>arXiv, <a href="https://arxiv.org/abs/2610.20865" target="_blank" rel="noopener noreferrer">Long-Context Drafting Does Not Require Long-Context Drafters (arXiv:2610.20865)</a>, Oct 14, 2026</li>
+<li>vLLM, <a href="https://hub.docker.com/r/vllm/vllm-openai-rocm" target="_blank" rel="noopener noreferrer">vllm/vllm-openai-rocm image on Docker Hub</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
