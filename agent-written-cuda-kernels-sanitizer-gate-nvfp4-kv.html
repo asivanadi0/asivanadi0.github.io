@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Passing the Fuzzer Is Not Enough: What a Sanitizer Gate Caught in an Autonomous NVFP4 KV Kernel Search — Anpoo Sivanadi</title>
+  <meta name="description" content="On December 12, 2026, an independent lab called Anumana published Report No." />
+  <link rel="canonical" href="https://asivanadi0.github.io/agent-written-cuda-kernels-sanitizer-gate-nvfp4-kv.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Passing the Fuzzer Is Not Enough: What a Sanitizer Gate Caught in an Autonomous NVFP4 KV Kernel Search — Anpoo Sivanadi" />
+  <meta property="og:description" content="On December 12, 2026, an independent lab called Anumana published Report No." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/agent-written-cuda-kernels-sanitizer-gate-nvfp4-kv.html" />
+  <meta property="article:published_time" content="2026-12-12T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Passing the Fuzzer Is Not Enough: What a Sanitizer Gate Caught in an Autonomous NVFP4 KV Kernel Search</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-12T18:00:00-08:00">12 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>On December 12, 2026, an independent lab called Anumana published <a href="https://nodelike.com/research/02-anumana-kernellab-sm120" target="_blank" rel="noopener noreferrer">Report No. 2, "Autonomous GPU Kernels Across Blackwell and Ada"</a>, with the kernels, logs and benchmark JSON in <a href="https://github.com/nodelike/anumana" target="_blank" rel="noopener noreferrer">nodelike/anumana</a> under the MIT license. The headline is a 4-bit (NVFP4) paged KV-cache decode kernel for workstation Blackwell. The part I care about is less glamorous: how they decided which agent-written kernels were allowed to count.</p>
+<p>Agent-written kernels are showing up in every engine announcement now. I wrote about <a href="https://asivanadi0.github.io/usmith-agent-built-serving-engines-gb300.html" target="_blank" rel="noopener noreferrer">uSmith building whole serving engines on GB300</a>, and this week <a href="https://blog.cloudflare.com/open-sourcing-infire/" target="_blank" rel="noopener noreferrer">Cloudflare said</a> it guided AI agents to tune the kernels in Infire. So the question is no longer whether agents can write a fast kernel. It is what a kernel has to pass before you let it near production traffic.</p>
+<h2>1. The setup</h2>
+<p>From the report and the campaign summary JSON in the repository:</p>
+<ul>
+<li>Hardware for the search: one NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120, 96 GB GDDR7, 188 SMs) on a Google Cloud g4-standard-48 spot VM. The report's measured GDDR7 streaming roofline is 1,454.34 GB/s.</li>
+<li>Runtime: 102.07 minutes, with an estimated spot cost of $3.74 to $4.76. In that window the loop evaluated 55 candidates: 30 for a KV4 paged decode kernel and 25 for a Gated DeltaNet (GDN) recurrent decode kernel. That is about 1.9 minutes per candidate (my arithmetic, 102.07 / 55).</li>
+<li>Target model: Qwen4-35B-A3B-FP8, a 40-layer hybrid with 10 full-attention layers and 30 GDN layers.</li>
+<li>A second phase checked the final kernel on an NVIDIA L4 (sm_89, 24 GB).</li>
+</ul>
+<p>The search ran on three parallel "islands" per target, so a raw CUDA C++ branch was not pruned early by a Triton branch that looked good first. The report does not say which model proposed the kernels.</p>
+<h2>2. The five gates</h2>
+<p>Every candidate had to pass five fixed gates, and the authors state that no thresholds, tolerances or held-out shapes changed during the search. The ones that matter:</p>
+<ul>
+<li>Gate 2 compares against an FP32 oracle across nine edge suites, including outlier_x100_softmax, unaligned_paged_lengths, unaligned_head_dim, noncontiguous_strided and batch_invariance.</li>
+<li>Gate 3 runs all four compute-sanitizer tools: memcheck, racecheck, initcheck and synccheck.</li>
+<li>Gate 4 flushes L2 (the summary lists a 256 MiB flush) and scores hidden held-out shapes, such as batch 16 at 131,072 tokens for KV4, that the proposer never sees.</li>
+</ul>
+<p>Two harness bugs were fixed before generation 1: ncu was profiling setup kernels instead of the target, and a Python random-number loop timed out building 128K-token test caches. Both are the kind of thing that quietly makes a leaderboard lie.</p>
+<h2>3. What the sanitizer caught</h2>
+<p>The aggregate numbers in campaign_01_summary.json: 55 evaluated, 11 rejected by Gate 2 fuzzing, 5 caught by the sanitizer, 39 passed all gates. So 5 of the 44 kernels that passed numerical fuzzing, 11.36%, still had memory or thread-safety violations (3 of 20 for KV4, 2 of 24 for GDN).</p>
+<p>The most useful detail is a sequence of Triton split-KV candidates. Racecheck reported 8 errors in generation 2, then 16 in generation 3, then 32 in generation 4. The proposer's own descriptions show it was trying to fix the race ("fixes Triton racecheck hazard", then "Race-free 1-warp Triton"), and every version passed FP32 fuzzing anyway. The hard rejection is what pushed the search to the CUDA C++ island with explicit cp.async staging and zero races.</p>
+<p>This lines up with NVIDIA's paper from last week, <a href="https://arxiv.org/abs/2612.06798" target="_blank" rel="noopener noreferrer">Correct but Unsafe: Memory- and Thread-Safety Violations in LLM-Generated CUDA Kernels</a> (arXiv, submitted December 4). Across eight models, two public benchmarks, a production agent framework and optimization loops, the authors find about one in seventeen test-passing kernels reads out of bounds, reads uninitialized memory or races, and nearly half of those still return correct outputs. Half the violations occur at inputs the tests never used, so a sanitizer run on the tested inputs misses them. Checking safety in every round of the loop cut one model's unsafe final kernels from 17 to 2 of 157, at a 14% speed cost for the simplest check. That is roughly 10.8% down to 1.3% (my arithmetic).</p>
+<p>The Anumana rate of 11.36% is about double the paper's one in seventeen, but on 44 kernels from one campaign I would not read much into the ratio. The direction is the point: functional tests do not imply memory safety, and the gap is large enough to matter.</p>
+<h2>4. The kernel result, read honestly</h2>
+<p>The report's own numbers deserve the same care.</p>
+<ul>
+<li>Phase 1 used prototype FP32 scales and compared against FlashInfer 0.7.7 FP8 E4M3 paged decode, where the champion reached a 1.1328x held-out geomean. That is a 4-bit kernel beating an 8-bit one, which is expected on a bandwidth-bound decode.</li>
+<li>Phase 2 switched to the standard NVFP4 layout (256-token pages, packed E2M1, per-16-element FP8 E4M3FN scales) and compared against FlashInfer 0.7.7 XQA NVFP4, the like-for-like baseline. The result is 1.01x. Parity, not a win. The 7.04x figure in the report's summary is against an unfused NVFP4 Triton kernel, which is a weak baseline.</li>
+<li>Bandwidth: 1,415.3 GB/s cold and 1,469.4 GB/s under CUDA Graphs. The cold number is about 97.3% of the stated roofline. The Graph number is about 1% above it (my arithmetic, 1,469.4 / 1,454.34), which suggests the roofline was measured differently from the Graph runs. I would want that explained before quoting either.</li>
+<li>Where it adds something: on the L4, FlashInfer XQA NVFP4 throws an SM12x-only assertion, so there is no shipping NVFP4 decode kernel to compare against there. The report's first fallback used a lookup table that spilled to local memory (it counts 26/90 spills); replacing it with one PTX prmt.b32 byte permute cut that to 8/90.</li>
+</ul>
+<p>Capacity is the practical win of any 4-bit KV cache. In live vLLM on the 96 GB card, the Phase 1 kernel held 6,914,509 tokens in a 45.72 GiB pool, 3.112x BF16 and 1.655x FP8. That is about 52.75 sequences of 131,072 tokens (my arithmetic, which matches the report's own figure). On a 24-task QuantCliff-128K eval, stock FP8 KV and NVFP4 KV both passed 21 of 24 with no regressions. Twenty-four tasks is a small sample.</p>
+<h2>5. Amdahl got the last word</h2>
+<p>The GDN kernel beat stock vLLM by up to 18% in isolation. In the live 40-layer model, the 30 GDN layers take about 0.337 to 0.521 ms of a 6.2 to 10.2 ms step, roughly 5% (my arithmetic), so end-to-end throughput moved by +0.13% to +0.77% on clean runs. Rows that showed bigger gains, one from a one-time Triton JIT compile, are flagged in the report rather than counted. I respect that. The report also notes the effect flips with cache state: the evict_first kernel looks 2x slower in a warm-L2 loop and wins under a cold-L2 flush sized like a full forward pass.</p>
+<h2>Caveats</h2>
+<ul>
+<li>This is a self-published report from a small independent lab, in a repository less than a week old, with no outside review yet. The artifacts are public, which is the right start, but I have not seen an independent reproduction.</li>
+<li>The hardware is workstation and cloud inference silicon (sm_120 and sm_89), not datacenter Blackwell. The sm_120 parts lack tcgen05 and Tensor Memory, so none of this transfers directly to B200 or GB300 kernels.</li>
+<li>The 262K-token Qwen3-8B end-to-end run (73.64 tok/s, 13.876 GiB decode peak versus 39.801 GiB for FP16) compares against unfused Triton, Q4 and FP16 baselines, not FlashInfer.</li>
+</ul>
+<h2>My take</h2>
+<p>The kernel is a competent parity result on a GPU class the big engines underserve. The harness is the contribution. If I were accepting agent-written kernels into a serving stack, I would copy three things:</p>
+<ul>
+<li>Run all four compute-sanitizer tools as a hard gate in every round, not once at the end. Both this report and the NVIDIA paper show fuzz-passing kernels that race or read out of bounds, and the paper shows sanitizing only the tested inputs misses half of them.</li>
+<li>Keep held-out shapes the proposer never sees, and flush L2 before timing. Warm-cache microbenchmarks reward the wrong kernels.</li>
+<li>Measure the end-to-end step before celebrating a kernel. An 18% kernel win that becomes under 1% of throughput is still worth merging, but it should not drive a roadmap.</li>
+</ul>
+<p>None of this is new to anyone who has shipped CUDA. What is new is the volume: when a loop can produce 55 candidates in under two hours, the test harness is the only reviewer that keeps up.</p>
+<h2>Sources</h2>
+<ul>
+<li>Anumana (nodelike.com), <a href="https://nodelike.com/research/02-anumana-kernellab-sm120" target="_blank" rel="noopener noreferrer">Report No. 2: Autonomous GPU Kernels Across Blackwell and Ada</a>, Dec 12, 2026</li>
+<li>GitHub, <a href="https://github.com/nodelike/anumana" target="_blank" rel="noopener noreferrer">nodelike/anumana</a> (MIT license), including <a href="https://github.com/nodelike/anumana/tree/main/results/kernellab" target="_blank" rel="noopener noreferrer">results/kernellab</a> and campaign_01_summary.json</li>
+<li>arXiv, <a href="https://arxiv.org/abs/2612.06798" target="_blank" rel="noopener noreferrer">Correct but Unsafe: Memory- and Thread-Safety Violations in LLM-Generated CUDA Kernels</a>, Ibn Ziad et al., submitted Dec 4, 2026</li>
+<li>GitHub, <a href="https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.7" target="_blank" rel="noopener noreferrer">FlashInfer v0.7.7 release</a></li>
+<li>Cloudflare Blog, <a href="https://blog.cloudflare.com/open-sourcing-infire/" target="_blank" rel="noopener noreferrer">Open-sourcing Infire: Lessons from building an inference engine in Rust</a>, Dec 11, 2026</li>
+<li>My earlier post, <a href="https://asivanadi0.github.io/usmith-agent-built-serving-engines-gb300.html" target="_blank" rel="noopener noreferrer">uSmith on GB300: Agent-Built Serving Engines</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
