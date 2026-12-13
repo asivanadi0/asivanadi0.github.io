@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Allotrope: Why Mixed-Precision KV Caches Rarely Speed Up Serving, and What a Shared Backend Changes — Anpoo Sivanadi</title>
+  <meta name="description" content="Every few weeks a new KV cache quantization paper shows that some tokens, heads or layers can live at 2 or 4 bits without hurting accuracy." />
+  <link rel="canonical" href="https://asivanadi0.github.io/allotrope-mixed-precision-kv-cache-slab-pool-vllm-sglang.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Allotrope: Why Mixed-Precision KV Caches Rarely Speed Up Serving, and What a Shared Backend Changes — Anpoo Sivanadi" />
+  <meta property="og:description" content="Every few weeks a new KV cache quantization paper shows that some tokens, heads or layers can live at 2 or 4 bits without hurting accuracy." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/allotrope-mixed-precision-kv-cache-slab-pool-vllm-sglang.html" />
+  <meta property="article:published_time" content="2026-12-13T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Allotrope: Why Mixed-Precision KV Caches Rarely Speed Up Serving, and What a Shared Backend Changes</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-13T06:00:00-08:00">13 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Every few weeks a new KV cache quantization paper shows that some tokens, heads or layers can live at 2 or 4 bits without hurting accuracy. Very few of those papers show the policy running faster than a stock serving engine. A paper submitted to arXiv on December 9, 2026 (UTC), <a href="https://arxiv.org/abs/2612.14202" target="_blank" rel="noopener noreferrer">Unifying Mixed-Precision KV Cache Policies for LLM Serving with Allotrope</a>, from researchers at The University of Hong Kong and Sun Yat-sen University, starts from that gap and builds one backend that nine published policies can share inside vLLM and SGLang.</p>
+<p>I have written about single-format low-bit KV before, for example <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">BitDecoding-FP4 on Blackwell</a> and <a href="https://asivanadi0.github.io/octave-kv-3-bit-kv-cache-rdna3-mi300x.html" target="_blank" rel="noopener noreferrer">Octave KV on AMD</a>. This one is different. It is about what happens to the allocator and the attention path when one request holds pages in several formats at once.</p>
+<h2>1. The gap the paper starts from</h2>
+<p>The motivating measurement is simple and a little embarrassing for the field. On Qwen3-8B, one RTX PRO 6000 Blackwell, a 32 GiB KV budget and 256 replayed SWE-agent histories, the original implementations of four mixed-precision policies held 1.4x to 4.2x as many concurrent requests as vLLM with a BF16 cache. Their output throughput was only 0.49x to 0.97x of that same BF16 baseline. Plain vLLM-FP8, by contrast, turned 2.1x concurrency into 1.28x throughput.</p>
+<p>The authors trace the loss to two places that every policy hits: storing pages whose sizes differ by format and whose demand shifts at runtime, and computing attention over a mix of formats. Their framing is that existing policies are combinations of four choices (token position, layer, KV head, and components inside a head such as separate key and value bit widths), so one backend should be able to serve all of them.</p>
+<h2>2. One pool for pages of different sizes</h2>
+<p>The storage design is the part I would steal first.</p>
+<ul>
+<li>The KV pool is cut into equal-sized slabs. A slab is either untyped or owned by one format, and it goes back to the untyped pool once its last page is freed, so capacity can move between formats as demand changes.</li>
+<li>A virtual page table maps each logical block ID from the engine to a format and a physical slot. When a page is converted or moved, only the table entry changes. vLLM's block table and SGLang's radix tree keep the same logical IDs, so prefix caching and continuous batching work without engine changes.</li>
+<li>Conversions are one-way along a declared graph of formats, write into new slots, and are published atomically at a step boundary, so a step never sees a page in two formats.</li>
+</ul>
+<p>Why not size slabs to the least common multiple of the page sizes, which removes tail waste? Because quantized formats carry scales and padding. On Qwen3-32B, a two-format policy already gives a 1.35 GiB (ZipCache) or 1.57 GiB (DiffKV) multiple, and mixing BF16, KIVI-K4V2 and DiffKV's format reaches 45.5 GiB, bigger than the 32 GiB pool. Allotrope instead picks a slab size offline that minimizes a waste bound, and reports total waste of 0.4% to 1.4% at the chosen size. Slabs up to 32 times larger stranded enough space to cut throughput by 1.8x to 2.6x.</p>
+<p>The ablation shows why this matters. TriAxialKV stores 79.2% of its cache in 2-bit pages, but an equal three-way static partition gives those pages only about a third of the pool. Moving to the shared pool raised its cache hit rate from 40.4% to 93.8% and added a 3.17x speedup. In a 10-minute burst on Llama-3.3-70B, the shared pool grew BF16 capacity 3.63x on demand and cut burst P90 TTFT by 3.6x.</p>
+<h2>3. Two attention paths, chosen by query count</h2>
+<p>FlashAttention and FlashInfer take one native format per call. Allotrope splits attention by format, runs native formats through those libraries and non-native integer formats through its own consumers, and merges the partial outputs using their log-sum-exp values, the same trick cascade attention uses.</p>
+<p>For non-native formats there are two paths. Decode, where each KV entry is read for very few query tokens, runs a fused kernel that dequantizes in registers and writes nothing back to HBM. Prefill, which is compute-bound, restores pages chunk by chunk into a fixed buffer and calls the native kernels. On H100 the crossover is at three query tokens: at one query token the fused path is 5.2x faster than restore, and from three upward restore wins. Across nine non-native formats, fused decode ran at 0.53x to 0.96x the latency of FA3 FP8, while restore kept prefill at 1.11x to 1.22x of FA3 FP8.</p>
+<p>All ten integer consumers share one 897-line parameterized CUDA decode template. The whole system is about 17k lines of Python and 2.4k lines of C++ and CUDA. The vLLM adapter is 1,685 Python lines loaded through vLLM's plugin mechanism, the SGLang adapter is 1,123 lines, and each policy takes 7 to 253 lines. The authors also say they used coding agents to implement parts of the system under their review.</p>
+<h2>4. The serving numbers, read with their baselines</h2>
+<p>The headline figures are all against FP8 production baselines, which is the comparison I care about:</p>
+<ul>
+<li>Up to 3.81x throughput (on Gemma-3-27B, compressing only the 10 global layers and leaving the 52 sliding-window layers in FP8), up to 1.84x higher request rate at 90% SLO attainment on vLLM, and 1.29x to 1.58x on SGLang.</li>
+<li>On the decode-heavy run without prefix caching (Qwen3-32B-FP8, 4K in and 4K out, 80 concurrent requests), vLLM-FP8 hit 29 preemptions and 743 tok/s. KVTuner on Allotrope ran 1,261 tok/s with zero preemptions, mean TPOT 56.9 ms versus 80.2 ms. That is about 1.70x (my arithmetic, 1,261 / 743), matching the paper's range. At 24 concurrent requests, where everything fits, MiKV and KVTuner were only 4% to 6% ahead and KIVI-K4V2 was slightly behind (561 versus 573 tok/s).</li>
+<li>Exposed GPU overhead from quantization, policy statistics and merges was 0.6% to 1.4% of per-token time, with host work under 0.8%.</li>
+</ul>
+<p>Two of the bigger numbers need context. The 7.2x to 46.4x throughput over original implementations is mostly a measure of how far research code is from a production engine; most of those repos lack tensor parallelism, continuous batching or prefix caching. The 53.2x P90 TTFT reduction comes from high arrival rates where, on my reading of the figures, the vLLM-FP8 baseline has run out of KV room and is queueing. In other words, the gains show up when KV capacity is the bottleneck, and Cocktail actually trailed vLLM-FP8 on the H100 setup because its FP16 segments shrink the pool.</p>
+<h2>5. The accuracy table is the part to read twice</h2>
+<p>Ported policies match their original implementations (average +1.2 points on BFCL-v3 and +0.6 on LongBench, no statistically significant drops). On Llama-3.3-70B most policies stay at the BF16 baseline. LongBench on Qwen3-32B-FP8 stays within 1.2 points except for Cocktail.</p>
+<p>Tool calling is where it breaks. On BFCL-v3 multi-turn with Qwen3-32B-FP8, the BF16 baseline scores 35.8. KIVI-K4V2 scores 24.8, MiKV 26.5 and Cocktail 19.5, drops of 9.3 to 16.3 points. MixKVQ (35.3) and KVTuner (32.0) sit at a similar 3.7 to 4.4 bit budget and hold up much better because they protect sensitive channels or layers. Same bits, very different outcomes. If your traffic is agents calling tools, a LongBench score will not tell you which policy is safe.</p>
+<h2>Caveats</h2>
+<ul>
+<li>The engines tested are vLLM v0.28.0 and SGLang v0.5.10. Current releases are <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">vLLM v0.35.0</a> and <a href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">SGLang v1.0.0</a>, which change KV defaults and add their own FP8 and low-bit options, so the baselines have moved.</li>
+<li>Hardware is 4x H100 SXM5 with TP4 and one RTX PRO 6000 (sm_120). There is no datacenter Blackwell, no AMD, and no disaggregated prefill and decode.</li>
+<li>I did not find a public code link in the paper, and this is a v1 preprint with no outside reproduction yet.</li>
+<li>The workload is replayed Codex SWE-bench Pro sessions averaging 58.5K tokens over 15.6 turns. That is a good fit for KV-bound agent traffic, and the gains depend on being KV-bound.</li>
+</ul>
+<h2>My take</h2>
+<p>The useful idea is not any single quantization policy. It is that policy and storage should be separate: a slab pool plus a page table lets a serving engine hold pages of several sizes without carving the pool up front, and a query-count switch keeps decode on a fused kernel and prefill on the native one. Both ideas would help anyone mixing FP8 and lower-bit pages, with or without this code.</p>
+<p>If I were evaluating this for a cluster, I would run my own tool-calling eval per model and per policy before anything else, measure at the concurrency where my FP8 deployment actually starts preempting, and rerun the baseline on a current engine release. The paper earns its gains where KV capacity is the limit. Below that line, the gains are small, 4% to 6% in the run where everything fit, and that is the number I would plan around.</p>
+<h2>Sources</h2>
+<ul>
+<li>arXiv, <a href="https://arxiv.org/abs/2612.14202" target="_blank" rel="noopener noreferrer">Unifying Mixed-Precision KV Cache Policies for LLM Serving with Allotrope</a>, Gan, Sun, Jiang, Wu and Liu, submitted Dec 9, 2026 (UTC); <a href="https://arxiv.org/html/2612.14202v1" target="_blank" rel="noopener noreferrer">HTML full text</a></li>
+<li>GitHub, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">vLLM v0.35.0 release</a></li>
+<li>GitHub, <a href="https://github.com/sgl-project/sglang/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">SGLang v1.0.0 release</a></li>
+<li>My earlier post, <a href="https://asivanadi0.github.io/bitdecoding-fp4-native-fp4-kv-cache-b300.html" target="_blank" rel="noopener noreferrer">FP4 KV Cache Without the Accuracy Cliff: What BitDecoding-FP4 Fixes on Blackwell</a></li>
+<li>My earlier post, <a href="https://asivanadi0.github.io/octave-kv-3-bit-kv-cache-rdna3-mi300x.html" target="_blank" rel="noopener noreferrer">Octave KV on AMD: What a 3-bit KV Cache Buys, and Where fp8 Still Wins</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
