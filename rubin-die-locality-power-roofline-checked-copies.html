@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rubin Has Two Dies and One Power Budget: What Modal Measured About Die Locality and Checked Copies — Anpoo Sivanadi</title>
+  <meta name="description" content="Most coverage of a new GPU generation stops at the headline ratios." />
+  <link rel="canonical" href="https://asivanadi0.github.io/rubin-die-locality-power-roofline-checked-copies.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Rubin Has Two Dies and One Power Budget: What Modal Measured About Die Locality and Checked Copies — Anpoo Sivanadi" />
+  <meta property="og:description" content="Most coverage of a new GPU generation stops at the headline ratios." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/rubin-die-locality-power-roofline-checked-copies.html" />
+  <meta property="article:published_time" content="2026-12-13T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Rubin Has Two Dies and One Power Budget: What Modal Measured About Die Locality and Checked Copies</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-13T18:00:00-08:00">13 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Most coverage of a new GPU generation stops at the headline ratios. Modal's kernel team published a post on December 8, 2026, <a href="https://modal.com/blog/reprogramming-rubin" target="_blank" rel="noopener noreferrer">Reprogramming kernels for Rubin</a>, by Arya Tschand, Will Hu and Charles Frye, that starts from those ratios and then goes looking for the details that do not show up in them. They found two: memory placement across the package's two dies matters more than it did on Blackwell, and Rubin adds a hardware way for one kernel stage to check whether another stage's data has landed.</p>
+<p>I touched on die locality in my post on <a href="https://asivanadi0.github.io/kimi-k3-1-pro-vera-rubin-dwdp-hbm-kv-pool.html" target="_blank" rel="noopener noreferrer">Kimi K3.1 Pro on Vera Rubin NVL72</a>, where the vLLM side reported about 18 TB/s for local reads versus 13 TB/s when weights are striped. Modal's work is on the SGLang side, and it adds the part I had not seen anyone measure: what crossing the die boundary does to power and clocks.</p>
+<h2>1. Rubin is "Blackwell, but bigger and faster", on paper</h2>
+<p>Modal's first-order summary is that Rubin brings no new data type and no new hardware unit. By their reading of the raw specs, Vera Rubin has about 2.3x the dense NVFP4 Tensor Core throughput and 2.4x the HBM-to-SM bandwidth of Blackwell Ultra, so the ridge point stays at roughly 1k FLOPs per byte for FP4 Tensor Core work. Rubin systems draw about 2.1x the power at TDP, for about a 10% gain in operations per joule.</p>
+<p>The roofline did not move, so Blackwell kernels should map over. The rest of the post is about why that is not the whole story.</p>
+<h2>2. The die boundary got relatively slower</h2>
+<p>Starting with Blackwell, one GPU is two compute dies in one package, and each die sits next to its own set of HBM stacks. A load from an SM on one die to the other die's HBM crosses the inter-die link. By default <code>cudaMalloc</code> interleaves memory across both dies, so about half of a kernel's traffic crosses that link.</p>
+<p>Modal's table is the clearest statement of why this matters more now:</p>
+<ul>
+<li>B300: 3.6 TB/s from local HBM, 2.4 TB/s from non-local HBM.</li>
+<li>VR200: 8.6 TB/s local, 3.6 TB/s non-local.</li>
+</ul>
+<p>Local reads grew 2.4x between generations, non-local reads only 1.5x. A local read on Rubin is now more than twice the throughput of a non-local one, up from about 50% faster on Blackwell.</p>
+<p>Their microbenchmarks show the shape. A memory-bound kernel gets the full 17 TB/s while most traffic stays local, falls off sharply once about 40% of the data is remote, and runs at about 80% of the localized rate with half the data remote.</p>
+<h2>3. Compute-bound kernels pay too, through the clock</h2>
+<p>This is the result I would put in front of anyone who plans capacity from a roofline. A compute-bound kernel lost about 6% of sustained throughput at 50% non-local data on VR200, against about 3% on B300. Throughput and clock fell together, within 0.5% across the sweep, so the loss was a lower clock, not memory stalls.</p>
+<p>They then estimate the cost of crossing the link directly. Pacing a reader at 4 TB/s and moving its data to the other die raised board power by about 200 W. At roughly 32 trillion bits per second, that works out to about 6 pJ per bit.</p>
+<p>The authors close the post by asking whether kernel engineers should switch to a power roofline, measured in operations per joule rather than per byte. I think that is the right question. They sped up a nominally compute-bound kernel by improving its memory placement, which a plain roofline says should not be possible. Once megakernels and fused pipelines keep compute, memory and network busy at the same time, power headroom becomes a shared limit, and data movement inside the package is part of that budget.</p>
+<h2>4. What localization bought on Kimi K3.1 Pro</h2>
+<p>Localizing a kernel takes two changes: split weights, state and caches so each half lives in one die's HBM, and have each thread block find which die it is running on and read only that die's half. Modal localized four Kimi K3.1 Pro kernels and compared them with stock SGLang (main at commit 4469f9f, FlashInfer 0.7.4, DeepGEMM 0.2.8):</p>
+<ul>
+<li>Routed MoE, which is 40% of the decode step. Each expert's weights are split across both dies, and only the small per-token activations still cross the link. Weight placement alone made the kernel faster than stock at larger batches but slower at small ones, so they also removed about 9 microseconds of fixed setup per call and about 3 microseconds of dependency checks on the load path. Against FlashInfer's trtllm-gen MoE kernel, the new path takes up to 24% less time and up to 20% less energy without changing outputs, and reads memory at 15.2 TB/s instead of 12.5 TB/s.</li>
+<li>Sparse attention index scan (DeepGEMM's paged MQA-logits kernel). The KV cache is split between dies and each die scans its own half first. Up to 11% less time and 12% less energy, but only for large batches of long requests, 16 or more requests of 64K to 512K tokens in their runs.</li>
+<li>KDA attention prefill, used by 69 of the model's 93 layers. Each thread block claims a work item whose data sits on its own die. Only about 2% less time, but up to 14% less energy.</li>
+</ul>
+<p>The end-to-end number is much smaller than the kernel numbers. At TP8 on 8 VR200s with speculative decoding, the verify step was 4% to 5% faster and used 2% to 4% less energy when checking 80 to 160 tokens at once. Below 80 tokens SGLang keeps the stock MoE kernel. Localized kernels send under 5% of their traffic over the link, against about half for stock.</p>
+<p>A gap like that between one kernel and the whole step is normal. The prefill energy savings, where time barely moved, may matter more to a power-capped rack than the speedups.</p>
+<h2>5. Checked copies: hardware sentinels for megakernels</h2>
+<p>At low concurrency a decode step is a chain of small dependent kernels, and each hand-off adds latency. Megakernels usually handle this with software sentinels: the producer's output buffer is filled with a marker value, and consumer thread blocks poll until it is gone. That takes two hops, HBM to registers, then registers to shared memory.</p>
+<p>Rubin adds TMA data validity reporting, which Modal calls a checked copy. The bulk copy from HBM into shared memory reports on an mbarrier whether any tested byte still held the marker, and the loader reissues the copy if so. There are two marker modes: <code>per_element::ff</code> tests every byte for 0xFF with no rule for the producer, and <code>per_16bytes</code> tests one element per aligned 16 bytes for negative zero, which requires the producer to write each 16-byte chunk in a single 128-bit store.</p>
+<p>In the routed-experts stage of NVIDIA's Kimi K3.1 megakernel, where FC1 writes each expert's 3,072-byte FP8 result plus 128 scale bytes armed with 0xFF, a checked copy replaced the software sentinel without changing outputs. The ready-tile hand-off went from 0.29 to 0.22 microseconds. Device timestamps only have 32 ns granularity, so this is a small, hard-to-measure win.</p>
+<p>They also give the limit: checked copies help only when the tile goes straight from shared memory into a Tensor Core instruction. If it has to be dequantized first, a software sentinel that lands in registers is likely better.</p>
+<h2>Caveats</h2>
+<ul>
+<li>This is one team's write-up about its own work on one model, Kimi K3.1 Pro. Most per-kernel results are shown as charts, and I have used only the numbers stated in the text.</li>
+<li>The code is mostly not merged. As of this evening, <a href="https://github.com/sgl-project/DeepGEMM/pull/166" target="_blank" rel="noopener noreferrer">DeepGEMM #166</a>, <a href="https://github.com/sgl-project/DeepGEMM/pull/167" target="_blank" rel="noopener noreferrer">DeepGEMM #167</a>, <a href="https://github.com/sgl-project/sglang/pull/52972" target="_blank" rel="noopener noreferrer">SGLang #52972</a> and <a href="https://github.com/flashinfer-ai/flashinfer/pull/10071" target="_blank" rel="noopener noreferrer">FlashInfer #10071</a> are open. The earlier weight-localization change for Mega MoE, <a href="https://github.com/sgl-project/sglang/pull/47976" target="_blank" rel="noopener noreferrer">SGLang #47976</a>, is merged. The SGLang path is opt-in.</li>
+<li>The baseline is FlashInfer 0.7.4 and DeepGEMM 0.2.8. FlashInfer has shipped <a href="https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.7" target="_blank" rel="noopener noreferrer">v0.7.7</a> since then, so the stock numbers may have moved.</li>
+<li>The 17 TB/s here and the 18 TB/s in the vLLM Kimi post are different measurements on different setups, so I would not compare them directly.</li>
+<li>The 6 pJ per bit figure is derived from a board-power delta, not a direct link measurement.</li>
+</ul>
+<h2>My take</h2>
+<p>The useful lesson is not the 24%. It is that on a two-die package, where memory lives is now a power question as well as a bandwidth question, and the cost shows up even in kernels that a roofline says are compute-bound. If I were bringing up Rubin nodes, I would add two things to the benchmark plan: a sweep of the fraction of non-local data for our heaviest memory-bound and compute-bound kernels, with clock and board power logged next to throughput, and an energy-per-token column beside every latency number.</p>
+<p>I would not plan capacity around the kernel-level gains. The end-to-end figure Modal reports is 4% to 5% on one step of one model, and the code to get it is still in review. What I would take now is the allocation habit: keep each die's working set in its own HBM wherever the framework allows, and treat default interleaving as a choice to measure rather than a safe default.</p>
+<h2>Sources</h2>
+<ul>
+<li>Modal, <a href="https://modal.com/blog/reprogramming-rubin" target="_blank" rel="noopener noreferrer">Reprogramming kernels for Rubin</a>, Arya Tschand, Will Hu and Charles Frye, December 8, 2026</li>
+<li>GitHub, <a href="https://github.com/sgl-project/DeepGEMM/pull/166" target="_blank" rel="noopener noreferrer">DeepGEMM #166: Mega MoE one-rank FP8xFP4 fast paths for die-local weights</a></li>
+<li>GitHub, <a href="https://github.com/sgl-project/DeepGEMM/pull/167" target="_blank" rel="noopener noreferrer">DeepGEMM #167: Paged MQA logits schedule for a KV cache homed in the locality domains</a></li>
+<li>GitHub, <a href="https://github.com/sgl-project/sglang/pull/52972" target="_blank" rel="noopener noreferrer">SGLang #52972: opt-in die-local routed MoE for target verify on two-die GPUs</a></li>
+<li>GitHub, <a href="https://github.com/sgl-project/sglang/pull/47976" target="_blank" rel="noopener noreferrer">SGLang #47976: Localize DeepGEMM Mega MoE weights across locality domains</a></li>
+<li>GitHub, <a href="https://github.com/flashinfer-ai/flashinfer/pull/10071" target="_blank" rel="noopener noreferrer">FlashInfer #10071: opt-in die-local block scheduling for KDA prefill on two-die GPUs</a></li>
+<li>GitHub, <a href="https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.7" target="_blank" rel="noopener noreferrer">FlashInfer v0.7.7 release</a></li>
+<li>vLLM Blog, <a href="https://blog.vllm.ai/blog/2026-12-10-kimi-k31-pro-vera-rubin" target="_blank" rel="noopener noreferrer">Optimizing Kimi K3.1 Pro on NVIDIA Vera Rubin: Up to 8x the Throughput of GB300</a></li>
+<li>My earlier post, <a href="https://asivanadi0.github.io/kimi-k3-1-pro-vera-rubin-dwdp-hbm-kv-pool.html" target="_blank" rel="noopener noreferrer">Kimi K3.1 Pro on Vera Rubin NVL72: Where the 8x Over GB300 Comes From, Layout by Layout</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
