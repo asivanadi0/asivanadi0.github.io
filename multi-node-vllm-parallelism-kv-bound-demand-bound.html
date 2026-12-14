@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KV-Bound or Demand-Bound: What 150,000 GPU Hours of Multi-Node vLLM Say About Choosing TP, PP, DP and EP — Anpoo Sivanadi</title>
+  <meta name="description" content="Most advice on parallelism for inference is either a vendor&#x27;s best case or a rule of thumb that was true on one node." />
+  <link rel="canonical" href="https://asivanadi0.github.io/multi-node-vllm-parallelism-kv-bound-demand-bound.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="KV-Bound or Demand-Bound: What 150,000 GPU Hours of Multi-Node vLLM Say About Choosing TP, PP, DP and EP — Anpoo Sivanadi" />
+  <meta property="og:description" content="Most advice on parallelism for inference is either a vendor&#x27;s best case or a rule of thumb that was true on one node." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/multi-node-vllm-parallelism-kv-bound-demand-bound.html" />
+  <meta property="article:published_time" content="2026-12-14T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>KV-Bound or Demand-Bound: What 150,000 GPU Hours of Multi-Node vLLM Say About Choosing TP, PP, DP and EP</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-14T06:00:00-08:00">14 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Most advice on parallelism for inference is either a vendor's best case or a rule of thumb that was true on one node. A new preprint from the University of Maryland, <a href="https://arxiv.org/abs/2612.17570" target="_blank" rel="noopener noreferrer">Evaluating Parallelism Strategies in LLM Inference via Performance Modeling and Benchmarking</a> by Prajwal Singhania, Emir Gencer and Abhinav Bhatele, sweeps tensor, pipeline, data and expert parallelism past two nodes, with enough runs to see the shape of the space. The authors describe it as the first large-scale study of inference scaling beyond two nodes, and I have not seen an earlier one at this breadth. The authors say the evaluation took more than 150,000 GPU hours. The preprint was submitted on December 10 and showed up in arXiv's cs.DC listing this morning.</p>
+<p>What I like about it is that it does not end with a winner. It ends with a question you can answer about your own deployment before you pick a layout.</p>
+<h2>1. The setup</h2>
+<p>Two systems, two models, one engine:</p>
+<ul>
+<li>Llama-3.1-70B (dense) on Perlmutter, where each node has four 40 GB A100 GPUs. It needs at least eight GPUs, so they scale from 8 to 64.</li>
+<li>GPT-OSS-120B (MoE) on Alps, where each node has four 96 GB GH200 GPUs. It needs at least four, so they scale from 4 to 32.</li>
+<li>Both machines use NVLink inside a node and HPE Slingshot 11 between nodes, with vLLM 0.15.1, NCCL 2.27.5 and the aws-ofi-nccl plugin.</li>
+</ul>
+<p>Three workloads: a BurstGPT production trace (about 752 input and 354 output tokens on average), a prefill-heavy synthetic set (about 8,203 in, 1,022 out) and a decode-heavy one (about 1,025 in, 8,179 out). The client is <code>vllm bench serve</code> in a closed loop at concurrency 64, 256 or 1024, with 1,000 requests per run and each run repeated three times. They sweep <code>max_num_batched_tokens</code> over 2048 to 16384 and report each metric at its best setting. PP is never used inside a node, so TP is at least 4 for the dense model, and the MoE runs always enable EP with no PP.</p>
+<p>Two tuning notes are worth copying. They set <code>gpu_memory_utilization</code> to 0.85 instead of the default 0.90, because vLLM sizes the KV pool without counting CUDA graph memory and the default ran out of memory. And they used vLLM's <code>allgather_reducescatter</code> dispatcher for MoE, because all-to-all backends such as <a href="https://github.com/deepseek-ai/DeepEP" target="_blank" rel="noopener noreferrer">DeepEP</a> need InfiniBand or RoCE with GPUDirect Async across nodes, which Slingshot does not have.</p>
+<h2>2. The one number that decides the regime</h2>
+<p>The performance model is built around a single quantity: running requests per data-parallel group, which is the smaller of the demand routed to that group (concurrency divided by the DP degree) and the number of requests its KV cache can hold.</p>
+<ul>
+<li>If demand exceeds KV capacity, the group is KV-bound. Requests queue for a KV slot, and any degree that adds KV capacity (TP, PP, or DP for MoE, which shards the experts) shortens that queue.</li>
+<li>If KV capacity exceeds demand, the group is demand-bound. Every request is already running, so more GPUs can only make each step faster, and TP, PP and MoE DP pay for that with communication.</li>
+</ul>
+<p>The model treats decode-only micro-batches as memory-bandwidth-bound and mixed batches as compute-bound, and the authors used SymPy and Z3 to work out which way each term moves as one degree grows. Their practical advice is that you can find the regime either from the model or by measuring running requests per group from the scheduler. I would do the second. It is one counter, and it explains most of what follows.</p>
+<h2>3. Dense model: DP wins, but how much depends on the regime</h2>
+<p>For Llama-3.1-70B, the two scaling paths that add DP (TP8 growing to TP8DP8, and TP4PP2 growing to TP4PP2DP8) beat pure TP and TP plus PP beyond eight GPUs, across workloads and concurrencies. The time breakdown shows why. At 32 GPUs, TP32 spent over 70% of its time in all-reduce. TP4PP8 kept its all-reduce inside a node but paid in point-to-point transfers and pipeline bubbles. DP for a dense model adds no communication at all.</p>
+<p>The scaling efficiency of TP plus DP on the prefill-heavy workload went from 45% at concurrency 64 to 93% at concurrency 1024. At 64, the groups ran out of demand: running requests per group fell from 36 to about 8 as GPUs were added. At 1024, they stayed near 36, which means KV-bound, and DP scaled nearly linearly. BurstGPT's short requests made its groups demand-bound beyond 16 GPUs even at 1024, so it never scaled well.</p>
+<p>PP has a cost that the regime exposes. At eight GPUs, TP4PP2 already spent 1.5x longer in GEMMs than TP8, because PP does not split weight reads across GPUs the way TP does. That cost does not shrink with batch size, so at low concurrency TP plus DP was 18% faster than TP plus PP plus DP at 64 GPUs. At concurrency 1024 the gap narrowed to 3%.</p>
+<p>Latency splits along the same line. At concurrency 64 on prefill-heavy, the lowest median TTFT dropped from 81 s at eight GPUs to under one second at 16, almost all of it queue time. At 1024 it started at 1,377 s and only reached 57 s at 64 GPUs, because the groups stayed KV-bound. Once queueing is gone, high PP gives the best median TTFT, since it pipelines prompt chunks, but high DP gives the best P95 TTFT, since it spreads requests that arrive together across groups.</p>
+<h2>4. MoE model: more GPUs can make it slower</h2>
+<p>GPT-OSS-120B is the part I would show anyone planning a bigger EP deployment. For prefill-heavy at concurrency 256, throughput rose from four to eight GPUs and then fell along every path. At 1024, the DP paths kept improving up to 16 GPUs and then fell. BurstGPT throughput dropped with GPU count from the start. Once the groups are demand-bound, more GPUs only add expert dispatch traffic.</p>
+<p>There is also a vLLM-specific trap. At four GPUs, DP4 spent 2.1x more time in MoE grouped GEMMs than TP4, because vLLM pads each DP group's batch to the largest batch across groups to stay compatible with CUDA graphs. When requests keep arriving and prefills are spread through the run, one group's mixed batch pads all the others. At 16 GPUs with all requests starting early, the gap dropped to 1.1x and DP16 beat TP16, because its all-gather and reduce-scatter cost less than TP's all-reduces.</p>
+<p>TPOT for prefill-heavy at concurrency 256 nearly doubled from four to eight GPUs, as groups became demand-bound and more steps carried a prefill chunk. TTFT at that concurrency fell from 81 s to 0.58 s between four and 16 GPUs, again almost all queue time.</p>
+<h2>5. A deviation worth knowing about</h2>
+<p>On the dense decode-heavy workload at concurrency 1024, TPOT got worse at intermediate scales, which the model did not predict. The cause is admission: vLLM admits requests based on their short prompts, then preempts some as their KV caches grow during decode and readmits them later, and that wait lands in TPOT rather than TTFT. If your traffic has long outputs, watch preemption counts next to TPOT.</p>
+<h2>Caveats</h2>
+<ul>
+<li>The hardware is a generation or two back for serving: 40 GB A100 and 96 GB GH200, four GPUs per node, Slingshot between nodes. The regime logic should carry over, but the crossover points will not.</li>
+<li>The software is vLLM 0.15.1 and NCCL 2.27.5. vLLM has shipped <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">v0.35.0</a> since then, and both padding behavior and dispatchers may have changed.</li>
+<li>The MoE runs could not use an all-to-all backend such as DeepEP on Slingshot. On InfiniBand or RoCE, the EP communication results could look different.</li>
+<li>Two models and one engine, with requests forced to their sampled output length by ignoring end-of-sequence tokens. The paper does not evaluate disaggregated prefill and decode or speculative decoding.</li>
+<li>The authors state that AI tools helped develop and refine the mathematical model. The empirical results are separate from that, but the model itself has not been independently checked as far as I know.</li>
+</ul>
+<h2>My take</h2>
+<p>The observation I would put into a deployment runbook is the regime test, not any of the layouts. Before adding GPUs to a vLLM deployment, log running and waiting requests per DP group under real traffic. If running requests sit flat at a ceiling while the queue grows, you are KV-bound, and adding GPUs with almost any parallelism will help, with DP the cheapest for dense models. If running requests fall as you add replicas, you are demand-bound, and more GPUs will mostly buy communication. For MoE with EP that can mean lower throughput.</p>
+<p>I would also take two smaller habits from the paper: keep <code>gpu_memory_utilization</code> below the default when CUDA graphs are on, and judge P95 TTFT separately from median TTFT, because the layout that wins one (high PP) is not the one that wins the other (high DP). I would rerun the dense sweep on current vLLM before trusting the exact crossover points, but the method is cheap enough to copy.</p>
+<h2>Sources</h2>
+<ul>
+<li>arXiv, <a href="https://arxiv.org/abs/2612.17570" target="_blank" rel="noopener noreferrer">Evaluating Parallelism Strategies in LLM Inference via Performance Modeling and Benchmarking</a>, Prajwal Singhania, Emir Gencer and Abhinav Bhatele, University of Maryland, v1 December 10, 2026</li>
+<li>arXiv, <a href="https://arxiv.org/html/2612.17570v1" target="_blank" rel="noopener noreferrer">HTML full text of the same paper</a></li>
+<li>GitHub, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.35.0" target="_blank" rel="noopener noreferrer">vLLM v0.35.0 release</a></li>
+<li>GitHub, <a href="https://github.com/deepseek-ai/DeepEP" target="_blank" rel="noopener noreferrer">DeepEP</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
