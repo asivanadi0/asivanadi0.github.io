@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>The Trace Blamed All-Reduce on MI355X. A 39 MB Bound Said the GPUs Were Waiting on the Host — Anpoo Sivanadi</title>
+  <meta name="description" content="Most of us have opened a multi-GPU trace, seen a fat collective band, and started reading NCCL or RCCL tuning notes." />
+  <link rel="canonical" href="https://asivanadi0.github.io/vllm-mi355x-trace-blamed-all-reduce-roofline.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="The Trace Blamed All-Reduce on MI355X. A 39 MB Bound Said the GPUs Were Waiting on the Host — Anpoo Sivanadi" />
+  <meta property="og:description" content="Most of us have opened a multi-GPU trace, seen a fat collective band, and started reading NCCL or RCCL tuning notes." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/vllm-mi355x-trace-blamed-all-reduce-roofline.html" />
+  <meta property="article:published_time" content="2026-12-15T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>The Trace Blamed All-Reduce on MI355X. A 39 MB Bound Said the GPUs Were Waiting on the Host</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-15T18:00:00-08:00">15 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Most of us have opened a multi-GPU trace, seen a fat collective band, and started reading NCCL or RCCL tuning notes. A post on the vLLM blog today, <a href="https://blog.vllm.ai/blog/2026-12-15-when-the-trace-blamed-all-reduce" target="_blank" rel="noopener noreferrer">When the Trace Blamed All-Reduce: Checking a Profiler Against Physical Bounds in vLLM</a> (AMD Team, December 15), is a clean worked example of why that instinct is often wrong, and what to check before you rewrite a collective. The workload is gpt-oss-120b on a single node with eight AMD Instinct MI355X GPUs.</p>
+<p>The setup, from the post: gpt-oss-120b has 36 layers, 128 experts and four active experts per token. AMD's checkpoint stores MoE weights in MXFP4 with FP8 activations, which the authors call W4A8. They swept TP1, TP2, TP4 and TP8 at concurrency 4 to 256, with 1K/1K and 8K/1K input and output lengths, and collected full rocprof traces at TP4 and TP8 with per-rank GPU and host timelines. The measurements are from mid-2026 on vLLM 0.23.1-dev, AITER 0.1.16 and Triton 3.6.0, and the serving command was re-verified on a vLLM 0.35.0rc1 image.</p>
+<h2>1. The bound that stopped the rewrite</h2>
+<p>In the first TP8 prefill traces, the QuickReduce all-reduce ranges took roughly half of the profiled step, and the slowest rank spent about twice as long there as the fastest, about 61% cross-rank imbalance. In decode, a clean run had collectives at about 14% of kernel time.</p>
+<p>Before touching the collective, they did the arithmetic. A 4096-token prefill chunk at hidden size 2880 in 2-byte elements is about 22.5 MB. A two-pass all-reduce at TP8 moves about 1.75 times the payload, so about 39 MB on the wire. A clean two-pass collective on this system sustained roughly 150 to 240 GB/s, which puts the transfer at about 0.16 to 0.26 ms. The trace showed a 7.81 ms stagger between ranks, about 30 times the transfer bound even at the slow end. The 39 MB figure is itself an upper bound, because the profiled all-reduces ran on the INT4 quantized path.</p>
+<p>The per-rank view made it obvious. At one site, seven ranks arrived early and waited about 6 to 8 ms, while rank 0 arrived last and went through in 0.17 ms. The profiler was right that time passed inside the all-reduce range. It was wrong as an explanation. A blocking collective is where arrival skew becomes visible, not where it comes from.</p>
+<h2>2. The real cause was on the host</h2>
+<p>The control experiment was simple: run the same serving command twice, back to back.</p>
+<ul>
+<li>Per-iteration GPU compute repeated within 0.7%.</li>
+<li>End-to-end throughput moved by about 24%, from 53.3 to 42.9 requests/s.</li>
+<li>The slow run had 130 to 160 ms host gaps that hit all eight ranks at once, centered near <code>_fused_add_rmsnorm_pad</code>, not inside a transfer kernel.</li>
+<li>On a host without a noisy neighboring workload, the worst gap was 2.7 ms and the median 32 us.</li>
+</ul>
+<p>The mechanism: the serving path used a fixed graph-capture window. Some shapes ran from a HIP graph, others fell back to eager per-kernel dispatch, which needs a longer CPU launch chain, and a contended host can interrupt that chain and leave every GPU idle. The fixes were to switch the affected Triton paths to AITER kernels and to widen graph capture with more compiled serving shapes.</p>
+<p>The authors are careful to give each change its own metric instead of stacking them:</p>
+<ul>
+<li>AITER kernel path: bottleneck-rank time in the profiled window fell from 6.11 s to 3.97 s (1.54x), and the sample stagger fell from 7.81 ms to 0.017 ms, about 460x. As they point out, no interconnect change makes a bandwidth-bound 39 MB transfer 460 times faster.</li>
+<li>Wider graph capture: 3.97 s to 3.94 s, with the remaining imbalance band down from 22.5% to 6 to 12%.</li>
+</ul>
+<h2>3. Behind the noise: a W4A8 MoE GEMM in two regimes</h2>
+<p>With host noise gone, the largest GPU block was the grouped expert GEMM. The roofline uses the MI355X spec roofs for this path, 5.0 PFLOP/s and 8 TB/s, a ridge at about 625 FLOP/byte, with measured tuned-kernel times on the y-axis and modeled arithmetic intensity on the x-axis (MXFP4 weights at 0.5 byte per element plus one scale byte per 32 weights, FP8 activations at 1 byte, BF16 outputs at 2).</p>
+<ul>
+<li>Decode, M = 16: about 3.8 FLOP/byte, 22.9 TFLOP/s, about 76% of the 8 TB/s roof. Faster math cannot help much here; fewer bytes, better access patterns and less padding can.</li>
+<li>Prefill, high M: about 680 FLOP/byte, just past the ridge, at 1.19 PFLOP/s, about 24% of the 5.0 PFLOP/s roof. That is where tile shape, pipeline stages and occupancy tuning have room.</li>
+</ul>
+<p>The fixes were per-shape gfx950 configs in AITER with a better fallback for untuned shapes, and a TP-aware gate for the CDNA4 MX-scale layout. Tensor parallelism shrinks the down-projection contraction dimension to K = 2880/TP, so 720 at TP4 and 360 at TP8. The swizzled scale layout needs <code>BLOCK_K</code> of at least 256. At K = 360 it steps a 512-element extent and masks 152 elements per pass, against 384 and 24 for the strided layout, which is +42.2% padding against +6.7%. In a matched-tuning A/B over 28 TP4/TP8 configs, strided won 23, swizzled won 3, and 2 were ties within 2%. Swizzled lost all 14 decode-heavy 1K/1K configs, by as much as 18.9%. The vLLM gate now selects swizzled for TP1 and TP2 and strided for TP4 and TP8, through one helper used by both weight loading and the kernel argument, because a mismatch can silently corrupt the scale tensor.</p>
+<h2>4. What TP8 actually costs on this model</h2>
+<p>This is the section for whoever picks the parallel layout:</p>
+<ul>
+<li>From TP4 to TP8 the expert GEMMs reached only about 61% strong-scaling efficiency.</li>
+<li>The router GEMM is replicated, not sharded; at TP8 it moved to a two-pass split-K path and rose from roughly 200 us to 411 us.</li>
+<li>TP8 uses a two-stage all-reduce, a fixed cost on each of roughly 73 collectives per token step.</li>
+<li>In the representative trace, the MoE block took 4,363 us at TP4 and 4,466 us at TP8, about 2.4% slower. The TP8 gain came from attention.</li>
+</ul>
+<p>On single-instance throughput, TP8 trailed TP4 at concurrency 4 (0.93x on 1K/1K, 0.95x on 8K/1K) and led at concurrency 256 (1.12x and 1.28x), with twice the GPUs, so about 0.56x and 0.64x per GPU. The authors conclude that two TP4 replicas would give more aggregate throughput per GPU on an 8-GPU node, and that TP8 buys single-instance capacity or latency.</p>
+<h2>End-to-end, and how to read it</h2>
+<p>Against the MI355X vLLM results the <a href="https://inferencex.semianalysis.com/" target="_blank" rel="noopener noreferrer">InferenceX dashboard</a> published before this work, the full stack reached 1.63x geometric mean on decode-heavy 1K/1K and 1.48x on prefill-heavy 8K/1K, with 2.3 to 2.4x on the best individual configs. The baseline covers only 32 of the 56 configs (12 at TP1, 10 at TP4, 10 at TP8, none at TP2). GSM8K, used as a regression guard, scored 0.961 strict-match on the optimized path against 0.954 at TP1 and 0.942 at TP8 for the baseline, with run-to-run spread of 0.951 to 0.965. The upstream changes are <a href="https://github.com/ROCm/aiter/pull/3428" target="_blank" rel="noopener noreferrer">AITER PR #3428</a>, <a href="https://github.com/ROCm/aiter/pull/3580" target="_blank" rel="noopener noreferrer">AITER PR #3580</a> and <a href="https://github.com/vllm-project/vllm/pull/44804" target="_blank" rel="noopener noreferrer">vLLM PR #44804</a>, all merged in June 2026.</p>
+<h2>Caveats</h2>
+<ul>
+<li>This is a vendor post with AMD's own testing claims (July 2026 for the end-to-end numbers, May 2026 for the decode roofline point). I did not rerun anything.</li>
+<li>The 1.63x and 1.48x combine graph capture, AITER kernels, GEMM tuning and the layout gate. The post says the gains should not be added, and the standalone contribution of GEMM tuning across the sweep was not isolated.</li>
+<li>The baseline is a published dashboard snapshot, not a same-day rerun, and it misses 24 of the 56 configs.</li>
+<li>Arithmetic intensity is modeled from a byte model, not read from HBM counters. Routing collisions at low M can shift the decode point.</li>
+<li>The stagger and bottleneck-rank numbers are profiled-window metrics, not throughput.</li>
+<li>The post links two CSV files with the raw data for Figures 1 and 5; both returned 404 when I checked at about 6 PM PT, so I could not inspect them.</li>
+<li>One model, one node, one host setup. The 130 to 160 ms stalls depended on a noisy neighbor that your hosts may or may not have.</li>
+</ul>
+<h2>My take</h2>
+<p>The lesson is a checklist I would add to any tensor-parallel performance review. First, bound the collective: payload, the two-pass factor and a measured clean bandwidth give you a transfer time in one line, and if the trace is 30 times that, look at arrival skew, not the wire. Second, run the same command twice and compare GPU time with end-to-end time; if GPU time repeats and throughput does not, the problem is on the host. Third, check graph-capture coverage for every shape your scheduler actually produces, and pin or isolate the CPUs that launch kernels. Only then tune kernels, by regime, with a roofline. And measure TP degree per GPU rather than per instance: on this model, TP8 paid for its attention gains with a slower MoE block and a router that got twice as expensive.</p>
+<h2>Sources</h2>
+<ul>
+<li>vLLM blog, <a href="https://blog.vllm.ai/blog/2026-12-15-when-the-trace-blamed-all-reduce" target="_blank" rel="noopener noreferrer">When the Trace Blamed All-Reduce: Checking a Profiler Against Physical Bounds in vLLM</a> (AMD Team, December 15, 2026), <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2026-12-15-when-the-trace-blamed-all-reduce.md" target="_blank" rel="noopener noreferrer">markdown source</a></li>
+<li>GitHub, <a href="https://github.com/ROCm/aiter/pull/3428" target="_blank" rel="noopener noreferrer">ROCm/aiter PR #3428</a>, <a href="https://github.com/ROCm/aiter/pull/3580" target="_blank" rel="noopener noreferrer">ROCm/aiter PR #3580</a>, <a href="https://github.com/vllm-project/vllm/pull/44804" target="_blank" rel="noopener noreferrer">vllm-project/vllm PR #44804</a></li>
+<li><a href="https://inferencex.semianalysis.com/" target="_blank" rel="noopener noreferrer">SemiAnalysis InferenceX</a> (baseline dashboard)</li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
