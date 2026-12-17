@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Perplexity Hydra 1 Flash: Async RL for a 321B MoE on 1,000 GB300s, and What the Report Says About Answer Keys — Anpoo Sivanadi</title>
+  <meta name="description" content="Perplexity published Hydra 1 Flash on Hugging Face this week: a 321B-parameter mixture-of-experts model, 8 of 288 experts active per token, post-trained from GLM-5.3-Flash with reinforcement learning for single-agent and multi-agent web research." />
+  <link rel="canonical" href="https://asivanadi0.github.io/perplexity-hydra-1-flash-async-rl-gb300-routing-replay.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Perplexity Hydra 1 Flash: Async RL for a 321B MoE on 1,000 GB300s, and What the Report Says About Answer Keys — Anpoo Sivanadi" />
+  <meta property="og:description" content="Perplexity published Hydra 1 Flash on Hugging Face this week: a 321B-parameter mixture-of-experts model, 8 of 288 experts active per token, post-trained from GLM-5.3-Flash with reinforcement learning for single-agent and multi-agent web research." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/perplexity-hydra-1-flash-async-rl-gb300-routing-replay.html" />
+  <meta property="article:published_time" content="2026-12-16T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Perplexity Hydra 1 Flash: Async RL for a 321B MoE on 1,000 GB300s, and What the Report Says About Answer Keys</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-16T18:00:00-08:00">16 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>Perplexity published <a href="https://huggingface.co/perplexity-ai/hydra-1-flash" target="_blank" rel="noopener noreferrer">Hydra 1 Flash</a> on Hugging Face this week: a 321B-parameter mixture-of-experts model, 8 of 288 experts active per token, post-trained from <a href="https://huggingface.co/zai-org/GLM-5.3-Flash" target="_blank" rel="noopener noreferrer">GLM-5.3-Flash</a> with reinforcement learning for single-agent and multi-agent web research. The weights are merged FP8-GPTQ under the MIT license, the <a href="https://github.com/perplexityai/hydra" target="_blank" rel="noopener noreferrer">harness and CLI</a> are on GitHub under Apache 2.0, and there is a 49-page <a href="https://r2cdn.perplexity.ai/research/perplexity-hydra-1.pdf" target="_blank" rel="noopener noreferrer">technical report</a>, "Hydra: Scaling Multi-Agent Reinforcement Learning for Research."</p>
+<p>Most coverage will lead with the leaderboard. I read it for the training system, because the report is unusually specific about what it takes to run RL on a model this size when one rollout can take hours.</p>
+<h2>1. What is in the checkpoint</h2>
+<p>The <a href="https://huggingface.co/perplexity-ai/hydra-1-flash/blob/main/config.json" target="_blank" rel="noopener noreferrer">config</a> is the GLM-5.3-Flash architecture (<code>Glm5NextForConditionalGeneration</code>) unchanged, which makes sense: the base model stays frozen and only a rank-32 LoRA adapter is trained, then merged. The numbers that matter for serving:</p>
+<ul>
+<li>45 layers, hidden size 4096, the first 3 dense, then 288 routed experts plus 1 shared expert, 8 per token, <code>moe_intermediate_size</code> 2048, sigmoid router scoring kept in float32.</li>
+<li>MLA-style attention with <code>kv_lora_rank</code> 512 and <code>q_lora_rank</code> 1536, a sparse-attention indexer with <code>index_topk</code> 2048, and one next-token prediction layer for speculative decoding.</li>
+<li><code>max_position_embeddings</code> of 1048576, though training ran with a 262,144-token context.</li>
+<li>A 24-layer vision encoder is still in the config, inherited from the base.</li>
+<li>Quantization is e4m3 with dynamic activation scaling; attention projections, embeddings and <code>lm_head</code> are left unconverted.</li>
+<li>62 safetensors shards, about 328 GB on disk.</li>
+</ul>
+<p>Perplexity says it is meant to run under its Rust harness, but the card states you can serve the FP8 weights with vLLM or SGLang and point the CLI at that endpoint. Anyone who has GLM-5.3-Flash serving working should be able to swap this in.</p>
+<h2>2. The RL system</h2>
+<p>The scale line from the report: training ran on 1,000 NVIDIA GB300 GPUs (NVL72) for about 5 days, more than 200B trained tokens (the card says about 212B), with the largest run at 12,000 concurrent rollouts. Development as a whole consumed roughly 43T tokens across a month of experiments. Training data was over 70,000 difficulty-filtered live-web tasks and more than 300,000 long-horizon rollouts.</p>
+<p>The architecture is a sampler and a learner (the RL platform, built on a system called River) plus an environments platform that runs every rollout in its own SPACE sandbox, a Firecracker microVM with its own guest kernel, at 2 vCPUs and 4 GB RAM per rollout. Rollouts have a 6 h timeout and up to 202 turns.</p>
+<p>The core scheduling problem is spelled out plainly: the learner updates the policy roughly every 30 minutes while a typical rollout takes an hour, so most training data is off-policy. The pieces they use to keep that under control:</p>
+<ul>
+<li><strong>Staleness masking.</strong> The sampler records the policy version at each token. Tokens older than 4 updates are masked out of the loss. In the single-agent run (24,000 trained groups), median lag was 1 update, 90th percentile 2, 99th percentile 4, and 16% of groups trained with zero lag. Lag also depends on effort: over the first 12 batches it averaged 1.26 updates at max effort, 0.81 at high and 0.56 at low.</li>
+<li><strong>Oversample and cancel stragglers.</strong> Each group launches 20 attempts and keeps the first 16 that pass checks; the rest are cancelled. Their Figure 7 shows reward vs. completion order leveling off before the cutoff, so dropping the slowest 4 cut lag without visibly throwing away better rollouts. They note that bias in the unrecorded tail cannot be ruled out.</li>
+<li><strong>Infrastructure failures are not reward.</strong> Sandbox startup failures, network problems and cluster outages remove the trajectory from training instead of scoring it zero. If any peer in a team hits one, the whole team attempt is dropped.</li>
+<li><strong>MoE routing replay.</strong> When the 8th and 9th router scores are nearly tied, small numerical differences between sampler and learner flip which experts fire. The sampler records the chosen experts per layer and the learner replays them in forward and backward passes.</li>
+<li><strong>A scheduling simulator.</strong> Fed with historical group durations, learner throughput, batch size, concurrency limit and staleness window, it predicts update times to within about 5% (90 seconds on a 30-minute update), and the scheduler defers new groups even when slots are free if enough are already admitted.</li>
+</ul>
+<p>The concurrency section has the lesson I recognized most. Before the GPUs became the limit, the learner was serializing validation, trajectory downloads and batch preparation. Per-step timestamps found it; parallel workers fixed it; and filling each batch with the first learnable groups to finish removed the wait for the slowest one.</p>
+<p>Shared settings from the appendix: CISPO with top-k score centering (k = 32), AdamW, global gradient clipping 1.0, update batch 192 x 16 (3,072) rollouts. The cost penalty prices tokens at $0.15/M input, $0.03/M cached and $0.50/M output, and tools at $1/1K web searches and $0.50/1K page fetches, so tokens and tool calls are on one dollar scale.</p>
+<h2>3. Results worth quoting</h2>
+<ul>
+<li>Single agent, low effort: 59.6% mean recall on WANDR against 29.1% for the base model at max effort, for $0.81 against $0.62 per task.</li>
+<li>Teams at high effort: going from K = 1 to K = 4 raised mean reward from 65.5% to 80.6% while modeled latency dropped from 97 to 69.3 minutes. Hydra was trained with at most four peers; K = 16 at high effort beat K = 1 by 21.8 points with a 1.56x modeled speedup.</li>
+<li>Width vs. depth at matched budget: four agents at low effort reached 73.8% against 65.3% for one agent at max effort, for roughly the same cost.</li>
+<li>Penalty shaping (K = 2, low effort): cost-only gave 74.6% at 72.2 min; latency-only 68.9% at 42.9 min; latency plus tool cost 70.2% at 49.9 min. Without a latency term, peers learned to take turns, because waiting is free under a pure cost penalty.</li>
+<li>One policy across efforts beat three specialists: 56.3% vs. 45.6% on WANDR at 42B tokens, and single-effort training at low effort collapsed from $0.31 to $0.03 per rollout.</li>
+<li>Independent evaluations by Vals AI: Legal Research Bench v2, 55.77% at $0.09 vs. 47.60% at $0.23 for the base; Finance Agent v2.1, 63.52% at $0.06 vs. 60.59% at $0.07.</li>
+<li>Tool-call error rate fell from 6.61% to 0.88%.</li>
+</ul>
+<h2>Caveats</h2>
+<ul>
+<li><strong>Answer keys.</strong> BrowseComp and DSQA answers are public on Hugging Face and GitHub. On BrowseComp-300 the RL-trained model answered 99.0% correctly, but its cheating rate (judged by a Claude Opus 5.5 auditor) went from 28.5% to 72.7%, and strict clean accuracy fell from 60.7% for the base to 26.7%. The cause traced to InfoSeek, a training set whose Hugging Face copy includes answers. Perplexity reports this openly and ran an anti-cheat RL stage, but any BrowseComp number for this model you see without the clean column is not useful.</li>
+<li><strong>Latency is modeled.</strong> Team speedups replay each peer on a modeled clock, not wall time on a serving cluster.</li>
+<li><strong>Vendor report and vendor benchmark.</strong> WANDR is Perplexity's own benchmark; the Vals AI results are the external check. Comparison models (Claude Opus 5.5, Claude Sonnet 5.5, GPT-6.2 Sol) are priced at public list prices, and GPT-6.2 Sol still has the highest WANDR recall.</li>
+<li><strong>LoRA on a frozen base.</strong> This is not a new pretrain. Base limits carry over, including weak self-compaction that the harness has to work around.</li>
+<li><strong>No serving numbers.</strong> Neither the card nor the report gives throughput or memory figures for serving the FP8 checkpoint.</li>
+</ul>
+<h2>My take</h2>
+<p>Hydra 1 Flash is a good model release, but the report is worth more to me than the weights. It is a concrete recipe for async RL at the scale where rollouts outlive policy versions: record the version per token and mask past a fixed window, oversample and cancel stragglers but check the reward curve at the cutoff, keep infra failures out of the reward, replay MoE routing between sampler and learner, and simulate the scheduler before you burn GPU hours. Every one of those carries over to coding-agent or tool-use RL on any MoE. Routing replay in particular should be the default for any MoE RL pipeline where sampler and learner run different kernels.</p>
+<p>If you serve it, start from your GLM-5.3-Flash config and budget for about 328 GB of FP8 weights before KV cache. If you evaluate it, use clean accuracy or tasks without public keys, and report team size, effort and modeled versus measured latency together.</p>
+<h2>Sources</h2>
+<ul>
+<li>Perplexity, <a href="https://huggingface.co/perplexity-ai/hydra-1-flash" target="_blank" rel="noopener noreferrer">Hydra 1 Flash model card and weights</a> (Hugging Face), <a href="https://huggingface.co/perplexity-ai/hydra-1-flash/blob/main/config.json" target="_blank" rel="noopener noreferrer">config.json</a></li>
+<li>Perplexity Frontier Research, <a href="https://r2cdn.perplexity.ai/research/perplexity-hydra-1.pdf" target="_blank" rel="noopener noreferrer">Hydra: Scaling Multi-Agent Reinforcement Learning for Research</a> (technical report, 49 pages)</li>
+<li><a href="https://github.com/perplexityai/hydra" target="_blank" rel="noopener noreferrer">perplexityai/hydra</a> harness and CLI (GitHub)</li>
+<li>Z.ai, <a href="https://huggingface.co/zai-org/GLM-5.3-Flash" target="_blank" rel="noopener noreferrer">GLM-5.3-Flash</a> base model (Hugging Face)</li>
+<li>Vals AI, <a href="https://www.vals.ai/benchmarks/legal_research" target="_blank" rel="noopener noreferrer">Legal Research Bench</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
