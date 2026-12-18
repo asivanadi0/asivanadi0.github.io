@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Same FP8 Weights, Different Answers on H100 and Blackwell: Why MMA Accumulation Precision Breaks Reproducibility — Anpoo Sivanadi</title>
+  <meta name="description" content="A peer-reviewed MICRO 2026 paper from Sungkyunkwan University and Sookmyung Women&#x27;s University, Not All Dot Products Are Equal: The Hidden MMA Arithmetic Design Space Drives Cross-Architecture LLM Inference Gaps (arXiv 2612.26952, 16 pages, open-source code at IDSLab-SKKU/NADPE), pins down a failure mode anyone running mixed GPU fleets has seen." />
+  <link rel="canonical" href="https://asivanadi0.github.io/hopper-blackwell-mma-accumulation-mxfp4-nvfp4-drift.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Same FP8 Weights, Different Answers on H100 and Blackwell: Why MMA Accumulation Precision Breaks Reproducibility — Anpoo Sivanadi" />
+  <meta property="og:description" content="A peer-reviewed MICRO 2026 paper from Sungkyunkwan University and Sookmyung Women&#x27;s University, Not All Dot Products Are Equal: The Hidden MMA Arithmetic Design Space Drives Cross-Architecture LLM Inference Gaps (arXiv 2612.26952, 16 pages, open-source code at IDSLab-SKKU/NADPE), pins down a failure mode anyone running mixed GPU fleets has seen." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/hopper-blackwell-mma-accumulation-mxfp4-nvfp4-drift.html" />
+  <meta property="article:published_time" content="2026-12-17T18:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Same FP8 Weights, Different Answers on H100 and Blackwell: Why MMA Accumulation Precision Breaks Reproducibility</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-17T18:00:00-08:00">17 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>A peer-reviewed MICRO 2026 paper from Sungkyunkwan University and Sookmyung Women's University, <a href="https://arxiv.org/abs/2612.26952" target="_blank" rel="noopener noreferrer">Not All Dot Products Are Equal: The Hidden MMA Arithmetic Design Space Drives Cross-Architecture LLM Inference Gaps</a> (arXiv 2612.26952, 16 pages, open-source code at <a href="https://github.com/IDSLab-SKKU/NADPE" target="_blank" rel="noopener noreferrer">IDSLab-SKKU/NADPE</a>), pins down a failure mode anyone running mixed GPU fleets has seen. Run the same quantized LLM from the same Docker image and vLLM build on an H100 and a Blackwell GPU, and you get different deterministic outputs.</p>
+<p>The Open Compute Project (OCP) Microscaling (MX) specification defines the storage formats and block scales for FP8 and FP4, then leaves the internal dot-product accumulation precision and evaluation order as "implementation-defined." Hardware vendors already fill in that blank differently across generations. On NVIDIA GPUs, FP8 Tensor Core instructions are labeled "FP32 accumulation" on both Hopper and Blackwell, yet their internal fixed-point alignment datapaths are not the same width. This paper proves that the internal matrix multiply-accumulate (MMA) accumulation microarchitecture is not a minor rounding detail. With software controlled, it is the sole source of cross-architecture inference score drift between Hopper and Blackwell.</p>
+<h2>1. Why the same FP8 model flips 5.2% of predictions between H100 and Blackwell</h2>
+<p>Modern GPU MMA units do not accumulate low-precision dot products in full IEEE 754 FP32 at every step. Building on prior reverse-engineering of commercial Tensor Cores, the paper parameterizes the internal datapath along three algorithms: Fused-Dot-Add (FDA), Chain-of-FDA (CoFDA, which splits the reduction dimension K into chunks of size CS), and Group-Dot-Fused-Summation (GDFS, used for block-scaled FP4 with group size GS, intra-group precision G, and inter-group precision F). After multiplying mantissas and summing exponents, partial products and the accumulator C are aligned to the maximum exponent and truncated to F fractional bits using round-to-zero (RZ) before fixed-point summation and FP32 normalization.</p>
+<p>The commercial table is stark:</p>
+<ul>
+<li><strong>Ada Lovelace (FP8):</strong> CoFDA, F=13, CS=16, C-fused.</li>
+<li><strong>Hopper (FP8):</strong> FDA, F=13, CS=32, C-fused. Even though the instruction reports FP32 accumulation, F=13 is 10 bits narrower than FP32's 23-bit mantissa.</li>
+<li><strong>Blackwell (FP8):</strong> FDA, F=25, CS=32, C-fused.</li>
+<li><strong>Blackwell (MXFP4 and NVFP4):</strong> GDFS, G=6, F=35, GS=16, C-fused.</li>
+</ul>
+<p>To measure how much error that 12-bit gap creates before any model runs, the authors benchmark six LLM GEMM shapes from Qwen-7B, LLaMA-3.1-8B, and LLaMA-3.1-70B against FP64 CPU ground truth, using IEEE 754 FP32 accumulation as the nonassociativity floor. On the LLaMA-3.1-70B q-proj GEMM (M=128, K=8192, N=8192), Blackwell (F=25) sits only 2x above the FP32 median error floor. Hopper (F=13) has a median per-element absolute error 10,153x larger than Blackwell, with a large share of elements exceeding 10^-1. Across all six shapes, Hopper RMSE sits between 10^-2 and 10^0 while Blackwell stays between 10^-5 and 10^-4, a three-to-four order-of-magnitude gap.</p>
+<p>Inside an end-to-end LLaMA-3.1-8B-Instruct (FP8-E4M3) run in vLLM, that GEMM error accumulates across continuation tokens and flips multiple-choice rankings. Between native H100 (F=13) and native RTX PRO 6000 Blackwell Workstation Edition (F=25), the prediction flip rate is 1.6% on PIQA, 2.7% on ARC-E, 5.1% on ARC-C, and 5.2% on WinoGrande. Aggregate accuracy hides how much is moving: ARC-C shows a 0.00 percentage-point delta (54.35 vs. 54.35) only because 2.0% of items flip in favor of Blackwell, 2.0% flip in favor of Hopper, and 1.2% stay wrong on both. WinoGrande moves by +1.42 percentage points in Hopper's favor (73.72 vs. 72.30), ARC-E moves by -0.42 in Blackwell's favor (78.96 vs. 79.38), and PIQA moves by +0.22 (81.07 vs. 80.85).</p>
+<p>The cleanest result in the paper is the cross-architecture control. The authors wrote a custom CUDA kernel that emulates arbitrary MMA accumulation arithmetic on CUDA cores, plugged it directly into vLLM to replace CUTLASS linear-layer GEMMs, and ran both GPUs from the exact same Docker image and vLLM build. Running Hopper's config (FDA, F=13) emulated on the Blackwell RTX PRO 6000 reproduced native H100 scores across all six benchmarks (ARC-C 54.35, ARC-E 78.96, PIQA 81.07, WinoGrande 73.72, LAMBADA 74.25, WikiText-2 perplexity 8.7564) to 16 significant digits, with bit-exact BF16 log-probabilities on every multiple-choice option. Running Blackwell's config (FDA, F=25) emulated on the H100 matched native RTX PRO 6000 (54.35, 79.38, 80.85, 72.30, 74.15, WikiText-2 perplexity 8.7502) bit for bit. The emulated CUDA kernel and native CUTLASS share no code, tiling, scheduling, or summation order. That rules out floating-point nonassociativity and memory-hierarchy differences: MMA accumulation configuration alone drives the gap.</p>
+<h2>2. What the design-space sweep says about C-fused vs. C-decoupled and GDFS</h2>
+<p>Because the emulation kernel runs on GPU (69x to 207x slower than native Tensor Cores, but 1,136x to 3,148x faster than MATLAB Tensor Core v0.2, validated bit-exact over 10,000 trials on LLaMA-3.1-70B shapes), the authors swept tens of accumulation configs across seven models in five families (LLaMA-3.1-8B-Instruct, LLaMA-3.1-70B-Instruct, Mistral-7B-Instruct-v0.2, Qwen2.5-7B-Instruct, Qwen2.5-14B-Instruct, Qwen3-30B-A3B MoE, and Qwen2.5-VL-7B-Instruct) and synthesized every datapath in RTL using Synopsys Design Compiler at 28 nm and 500 MHz for a K=64 tile.</p>
+<p>Two hardware findings stand out:</p>
+<ul>
+<li><strong>Accumulator coupling matters more than raw bitwidth.</strong> NVIDIA uses C-fused accumulation, where the running accumulator C enters the reduced-precision F-bit fixed-point datapath alongside the K partial products. Under C-fused CoFDA, iso-accuracy (within 1% of baseline WikiText-2 perplexity) requires F &gt;= 13 for FP8 and NVFP4 and F &gt;= 11 for MXFP4; below that, perplexity collapses catastrophically. AMD Matrix Cores use C-decoupled accumulation, keeping C outside the reduced-precision datapath and merging it in a wider second alignment stage (evaluated at DotGeneral F=23). C-decoupled holds iso-accuracy all the way down to F=7 across all three formats and avoids catastrophic collapse even at F=3. Although the decoupling stage adds 17.3% to 20.5% energy at matched F, operating at lower F narrows the iso-accuracy energy penalty to +4.9% on MXFP4 and +8.7% on NVFP4, and flips it to a 12.0% energy reduction on FP8 (at F=5).</li>
+<li><strong>Commercial GDFS accumulators overspend on F.</strong> Under GDFS, intra-group precision G sets whether a model stays in the iso-accuracy band (G &gt;= 4 suffices across FP8, MXFP4, and NVFP4; G=3 degrades ARC-C by up to -1.9 percentage points), while inter-group precision F mostly pushes energy up without improving perplexity. Against Blackwell's native G=6, F=35, GS=16, the Pareto-optimal config G=4, F=11, GS=16 keeps every benchmark within 1.1 percentage points of baseline while cutting area by 20.4% (10,494 to 8,357 um^2) and energy by 16.3% (58.0 to 48.6 fJ/op, +0.034 PPL) on MXFP4, and cutting area by 18.6% (11,904 to 9,684 um^2) and energy by 16.7% (65.7 to 54.7 fJ/op, +0.072 PPL) on NVFP4. On FP8, G=4, F=13, GS=8 cuts area by 54.1% and energy by 51.1% relative to G=32, F=35 (8,182 um^2, 92.8 fJ/op, +0.086 PPL). Even though OCP MX defines a 32-element block, subdividing intra-group accumulation to GS=16 saves 9.7% to 21.4% area (mean 16.8%) over GS=32 with no perplexity loss.</li>
+</ul>
+<p>The same thresholds hold across scale (7B to 70B), vision-language evaluation (Qwen2.5-VL-7B on MMStar), sparse MoE routing (Qwen3-30B-A3B, whose narrow K=768 expert projections still hit iso-accuracy at F &gt;= 13 under CoFDA and G &gt;= 5 under GDFS), and autoregressive decode (LLaMA-3.1-8B-Instruct on GSM8K and HumanEval, which track baseline at high F and collapse to 0.6% and 0% at F=7 under FP8-CoFDA).</p>
+<h2>3. Where software mitigations stop</h2>
+<p>Cluster engineers often reach for split-K GEMM reductions to claw back numerical accuracy in software. The authors tested a runtime split-K=8 path on CoFDA that accumulates each K segment in the F-bit datapath and combines partials in FP32. On LLaMA-3.1-8B-Instruct, split-K=8 rescued F=9 WikiText-2 perplexity from 11.31 down to 8.78 (matching the F=25 baseline of 8.75). It could not rescue F=7 (9.22) or F=5 (24.4). Software reduction helps at the DotGeneral level, but it cannot undo truncation that already happened inside each MMA instruction.</p>
+<h2>Caveats</h2>
+<ul>
+<li><strong>Attention stayed in BF16 for the main sweep.</strong> Following vLLM's default, the kernel replaces linear-layer GEMMs only. When the authors also emulated FP8 attention (CoFDA, CS=32, F=13 vs. F=25), the Hopper-vs-Blackwell flip rate rose from 5.2% to 6.8% on WinoGrande and 5.1% to 5.6% on ARC-C, so the GEMM-only numbers are a lower bound, especially on long sequences.</li>
+<li><strong>Native cross-architecture validation covers FP8 on NVIDIA only.</strong> Hopper has no native MXFP4 or NVFP4 Tensor Cores, and the paper does not include a native AMD Matrix Core hardware run in Table VI.</li>
+<li><strong>Synthesis numbers are single-tile RTL at 28 nm / 500 MHz.</strong> Area and energy savings reflect one K=64 dot-product datapath, not a full-chip Tensor Core macro on a leading-edge process.</li>
+<li><strong>C-decoupled was modeled at full FP32 on the C path.</strong> Intermediate C-path precisions and stochastic rounding are left to future work.</li>
+</ul>
+<h2>My take</h2>
+<p>If you operate heterogeneous H100 and Blackwell clusters, or migrate an evaluation harness from Hopper to Blackwell, "FP8-E4M3" or "MXFP4" is not a complete reproducibility spec. A 1.4-point swing on WinoGrande or a 5% item-level flip rate can happen with the exact same weights, container, and vLLM build, purely because Hopper truncates to F=13 and Blackwell keeps F=25. Before debugging a suspected serving regression after a hardware refresh, check whether the eval crossed an MMA generation boundary. Publishing F, G, CS, GS, and C-coupling in the OCP MX spec would let operators know what "FP32 accumulation" actually buys.</p>
+<h2>Sources</h2>
+<ul>
+<li><a href="https://arxiv.org/abs/2612.26952" target="_blank" rel="noopener noreferrer">arXiv:2612.26952 abstract: Not All Dot Products Are Equal: The Hidden MMA Arithmetic Design Space Drives Cross-Architecture LLM Inference Gaps</a></li>
+<li><a href="https://arxiv.org/pdf/2612.26952" target="_blank" rel="noopener noreferrer">arXiv:2612.26952 PDF (MICRO 2026 accepted version, 16 pages)</a></li>
+<li><a href="https://github.com/IDSLab-SKKU/NADPE" target="_blank" rel="noopener noreferrer">IDSLab-SKKU/NADPE open-source MMA emulation framework on GitHub</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
