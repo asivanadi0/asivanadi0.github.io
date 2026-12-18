@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Prefix-Cache Thrashing in vLLM and SGLang: Why Your Cluster's Stability Limit Is Still All-Miss Capacity — Anpoo Sivanadi</title>
+  <meta name="description" content="A paper from Iowa State University, Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving (arXiv 2612.29390, December 17, 2026), isolates a failure mode facing teams sizing GPU clusters for multi-turn agents." />
+  <link rel="canonical" href="https://asivanadi0.github.io/prefix-cache-thrashing-vllm-sglang-admission-control.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="Prefix-Cache Thrashing in vLLM and SGLang: Why Your Cluster's Stability Limit Is Still All-Miss Capacity — Anpoo Sivanadi" />
+  <meta property="og:description" content="A paper from Iowa State University, Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving (arXiv 2612.29390, December 17, 2026), isolates a failure mode facing teams sizing GPU clusters for multi-turn agents." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/prefix-cache-thrashing-vllm-sglang-admission-control.html" />
+  <meta property="article:published_time" content="2026-12-18T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>Prefix-Cache Thrashing in vLLM and SGLang: Why Your Cluster's Stability Limit Is Still All-Miss Capacity</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-18T06:00:00-08:00">18 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>A paper from Iowa State University, <a href="https://arxiv.org/abs/2612.29390" target="_blank" rel="noopener noreferrer">Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving</a> (arXiv 2612.29390, December 17, 2026), isolates a failure mode facing teams sizing GPU clusters for multi-turn agents.</p>
+<p>When an agent loops through tool calls, each follow-up resends the growing history plus new tool output. Prefix caching in SGLang and vLLM retains recent KV blocks in GPU memory so follow-ups skip redundant prefill, letting an engine run above its cache-disabled (all-miss) throughput, lambda_ref, while active working sets fit in the pool. Under first-come-first-served (FCFS) scheduling and LRU eviction, however, operating above lambda_ref is metastable. Once a burst pushes working sets past pool capacity, the engine falls into persistent thrashing where hit rates collapse near zero, prefill explodes, and queues grow until run end.</p>
+<h2>1. How a one-minute surge locks SGLang and vLLM into persistent thrashing</h2>
+<p>The authors tested SGLang 0.5.22 and vLLM 0.32.0 under FCFS scheduling on an A100 80GB PCIe GPU running Qwen2.5-7B-Instruct (300,000-token and native 955,757-token pools), Llama-3.1-8B-Instruct, an H200 (600,000-token pool), a 48 GB A40 (200k and 300k pools), TP4 Qwen2.5-32B on four A100 40GB GPUs, and a four-replica routed A100 SGLang cluster.</p>
+<p>On the default A100 setup, synthetic sessions start at 2,000 tokens, average 14.8 turns (geometric 1/15, capped at 60), append 650 tokens per follow-up (100 decoded plus 550 fresh), and wait an exponential 5 s tool time between turns. Cache-disabled throughput lambda_ref is 0.0715 sessions/s (measured at 32 closed-loop sessions). The authors also replayed 500 SWE-bench Verified trajectories (mini-SWE-agent) at 2.00 lambda_ref and tested a shared 8,000-token prefix workload.</p>
+<p>Unbursted baselines above lambda_ref stayed healthy (30 of 30 single-GPU runs). Injecting a one-minute 200-session burst at t=1,200 s flipped every platform into collapse:</p>
+<ul>
+<li><strong>Persistent thrashing across every setup.</strong> The surge collapsed 30 of 30 runs across five single-GPU configs at two rates each (default A100, vLLM, and Llama-3.1-8B at 1.35 and 1.65 lambda_ref; H200 600k at 1.5 and 2.0; native-pool SGLang at 2.5 and 4.0), 10 of 10 fresh seeds, 8 of 8 A40 runs at 1.65 lambda_ref, 4 of 4 SWE-bench replay runs (100-session burst), 3 of 3 shared-prefix runs, and all 8 four-GPU TP4 32B runs (all 8 ended at zero hits, 5 meeting the queue-slope rule). Every collapsed vLLM run preempted 64 to 97 requests, versus zero across 81 FCFS SGLang runs.</li>
+<li><strong>Gradual ramps and longest-prefix-match scheduling still collapse.</strong> Spreading those 200 sessions over 10 or 30 minutes collapsed 8 of 8 A100 runs and 8 of 8 A40 runs. Across five seeds, collapse climbed from 0 of 5 at a 25-session burst to 5 of 5 at 100 sessions (50% onset between 25 and 40). SGLang's longest-prefix-match scheduler collapsed in 8 of 10 runs once waiting queues passed 128 and reverted to FCFS; disabling the fallback left zero high-hit runs.</li>
+<li><strong>Order-of-magnitude latency and prefill blowup.</strong> Across 12 setup-rate pairs (123 runs), post-surge median session latency rose by at least 20.8x to 35.4x over capped runs in the 9 pairs reaching a median (1,571 s vs. 58.6 s capped at 1.35 lambda_ref) and went unreached in three pairs (18% to 72% unfinished). Thrashing recomputed 9.5x to 25.9x more uncached prefill tokens, cutting throughput to 0.37x to 0.84x of capped and SLO goodput (140 s deadline, 2x baseline p95) to 0.03 of baseline versus 0.80 capped.</li>
+</ul>
+<h2>2. Why prefix hits cannot move the stability threshold above all-miss capacity</h2>
+<p>Theorem 1 models FCFS admission over an M-token LRU KV pool and proves the stability boundary is lambda_c = mu<em> lambda_miss, where lambda_miss is unit-speed all-miss capacity and mu</em> is deep-queue speed. Below lambda_c, queues empty infinitely often and follow-ups hit. Above lambda_c, there is almost surely a finite time after which no newly sent follow-up hits and queues grow linearly, however cheap a hit is.</p>
+<p>The mechanism is working-set eviction amplification. Under FCFS and LRU's stack property, if earlier-sent outstanding requests from other sessions plus session i's cached entry exceed M, those earlier requests enter first and evict session i's prefix before its follow-up runs. On the 300,000-token pool, 150 outstanding requests fill M and guarantee a miss. Once misses dominate, the engine runs at all-miss speed and cannot drain arrivals above lambda_c.</p>
+<p>Post-surge rate cuts verify the boundary. After inducing thrashing, the authors stepped arrival rates down at t=2,400 s and ran up to 12 hours. Synthetic SGLang and vLLM runs recovered at 0.80 lambda_ref or lower (0 of 3 within 8,700 s at 0.85 lambda_ref) and stayed trapped at 1.15 lambda_ref. Fine 12-hour cuts on default SGLang localized the recovery boundary to 1.0055 lambda_ref (95% CI [0.9709, 1.0371]), matching measured deep-queue capacity mu_hat* = 1.019 lambda_ref ([1.009, 1.030]). On the A40 at 300,000 tokens, cuts separated at 0.968 lambda_ref ([0.956, 0.979]). Drain near threshold is slow: at 0.95 lambda_ref, 6 of 6 runs showed negative drift, yet only 1 of 6 restored hits within 12 hours (vs. 3 of 3 at 0.90 lambda_ref), matching the V_psi(0) / (1 - rho) drain law.</p>
+<h2>3. Multi-replica escape routing cascades, and which admission controls work</h2>
+<p>On a four-replica A100 SGLang cluster at 1.35 lambda_ref per replica (mixed traffic, no shared prefixes) hit with a 400-session surge on replica e0:</p>
+<ul>
+<li><strong>Sticky routing</strong> contained collapse to e0 (3 of 3 lost hits on e0 while peers stayed healthy).</li>
+<li><strong>Load-aware escape routing</strong> absorbed 200 sessions (3 of 3) but cascaded thrashing across all 4 of 4 replicas at 400 sessions (3 of 3). Migrating a follow-up forces a cold miss, injecting full-prefill load into peers and toppling them too. Median latency jumped from 15.7 s to 255.8 s, and uncached prefill hit 7,756 tokens/req.</li>
+<li><strong>Escape routing plus a per-replica cap of 32</strong> kept hits across all four replicas (3 of 3) at 18.7 s median latency (0% unfinished) and 991 tokens/req: 13.7x faster with 7.8x less prefill than uncapped escape, and 2.7x faster than a global cap of 128.</li>
+</ul>
+<p>On a single A100 at 1.65 lambda_ref under a 200-session surge (Table 3, 4 seeds, 140 s deadline; no-burst reference 575.0 on-time sessions, 1.88 s p95 first reply), eight controllers separated sharply:</p>
+<ul>
+<li><strong>Shed at n=20 active sessions:</strong> 24.6% rejected, 584.5 on-time, 1.93 s p95, high-hit (4 of 4).</li>
+<li><strong>Shed on latency (above 2x unbursted p95):</strong> 26.2% rejected, 508.5 on-time, 8.88 s p95, high-hit.</li>
+<li><strong>Session parking (pause under token load):</strong> 0% rejected, 44.3% waited (11 s median), 485.2 on-time, 646 s p95, high-hit.</li>
+<li><strong>Headroom admission:</strong> 0% rejected, 67.5% waited (75 s median), 409.8 on-time, 690 s p95, high-hit.</li>
+<li><strong>Lossless session cap (queue at n=20):</strong> 0% rejected, 58.4% waited (117 s median), 379.8 on-time, 803 s p95, high-hit (kept hits in 30 of 30 single-GPU runs and 4 of 4 replay runs at cap 12).</li>
+<li><strong>CONCUR AIMD and scaled AIMD:</strong> 0% rejected, 329.5 and 336.0 on-time, 803 s and 790 s p95, high-hit.</li>
+<li><strong>TTL cache pins (soft pin and hard lock at 0.95 tool-time quantile):</strong> collapsed (65.8 and 65.0 on-time, matching unmodified FCFS at 65.0).</li>
+</ul>
+<p>Once collapsed, engaging a <strong>between-turn pausing cap</strong> mid-overload restored hits in 9 of 9 initial and 10 of 10 fresh-seed A100 runs, 7 of 7 valid runs of 8 (1.35 lambda_ref) and 8 of 8 (2.0 lambda_ref) on A40, and 4 of 4 runs on TP4 32B at 1.50 lambda_ref (cap 18 at 1,800 s, auto-releasing at 4,810 to 5,320 s and cutting uncached prefill 12.0x). Theorem 2 derives pool-sized caps n<em> eliminating collapse at all rates under processor sharing (n</em> = 4, 7, 14, 21 for 150k, 300k, 600k, and 955,757 tokens, certifying 0.672, 1.239, 2.151, and 2.804 lambda_ref). Tool dwell time D bounds any fixed cap at n / (D + W_h): at 1.65 lambda_miss, every n &lt;= 8 is unstable, and cap 12 destabilizes above lambda_miss once mean tool time exceeds 11.88 s.</p>
+<h2>Caveats</h2>
+<ul>
+<li><strong>Model-to-engine gaps.</strong> Engines reuse partial prefixes, evict during decode, and preempt (vLLM preempted in every collapsed run). At 300k tokens and 1.15 lambda_ref, n* = 7 kept hits in 4 of 4 A100 runs but bounded queues in 2 of 4 (vs. 8 of 8 on A40) because real engines batch rather than processor-share; cap 20 at 300k is certified only below 0.9502 lambda_ref.</li>
+<li><strong>Native-pool and A40 200k thresholds are unresolved.</strong> Fine cut localization finished at 300,000 tokens on A100 and A40; the 955,757-token native pool and A40 200k pool remain unbracketed.</li>
+<li><strong>Workload scope.</strong> Live runs used synthetic Poisson arrivals without client backoff (plus SWE-bench replays, where 0.80 lambda_ref cuts restored hits within 12 hours in 1 of 5 runs), and the diurnal trace study (6% to 72% of the day collapsed at 70% warm capacity vs. 0.1% Poisson) ran in a simulator.</li>
+</ul>
+<h2>My take</h2>
+<p>If you serve multi-turn agents on vLLM or SGLang, measure cache-disabled lambda_ref before trusting warm-cache numbers. Prefix caching buys steady-state headroom, but without per-replica concurrency control a brief burst causes a sticky outage that will not heal until load drops well below lambda_ref. Never pair uncapped overflow routing with sticky prefix caches, and size per-replica caps or shedding against tool dwell time, not GPU batch limits.</p>
+<h2>Sources</h2>
+<ul>
+<li><a href="https://arxiv.org/abs/2612.29390" target="_blank" rel="noopener noreferrer">arXiv:2612.29390 abstract: Prefix-Cache Thrashing: Stability Limits and Admission Control in LLM Agent Serving</a></li>
+<li><a href="https://arxiv.org/pdf/2612.29390" target="_blank" rel="noopener noreferrer">arXiv:2612.29390 PDF (Iowa State University, December 17, 2026)</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
