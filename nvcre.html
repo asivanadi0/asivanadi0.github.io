@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>A first look at NVIDIA Cluster Readiness Engine — Anpoo Sivanadi</title>
-  <meta name="description" content="What NVIDIA Cluster Readiness Engine (NVCRE) v0.16.0 is, how its certification catalog and APIs compose, and how to run your first certification from the official docs." />
+  <meta name="description" content="What NVIDIA Cluster Readiness Engine (NVCRE) v0.17.0 is, how its certification catalog and APIs compose, and how to run your first certification from the official docs." />
   <link rel="canonical" href="https://asivanadi0.github.io/nvcre.html" />
   <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
   <meta property="og:title" content="A first look at NVIDIA Cluster Readiness Engine — Anpoo Sivanadi" />
-  <meta property="og:description" content="Node Ready is not GPU-cluster ready. How NVCRE v0.16.0 certifies GPU clusters with real NCCL and training workloads." />
+  <meta property="og:description" content="Node Ready is not GPU-cluster ready. How NVCRE v0.17.0 certifies GPU clusters with real NCCL and training workloads." />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://asivanadi0.github.io/nvcre.html" />
   <meta property="article:published_time" content="2026-09-02T12:00:00-07:00" />
@@ -38,7 +38,7 @@
         <p class="article-meta">
           <time datetime="2026-09-02">2 September 2026</time>
           · Anpoo Sivanadi
-          · based on <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0</a> (15 Dec 2026)
+          · based on <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0</a> (21 Dec 2026)
         </p>
         <p class="dek article-dek">
           Node Ready is not the same as GPU-cluster ready. NVCRE runs real
@@ -66,10 +66,10 @@
         </p>
         <p>
           This note is a practitioner reading of the product from the official
-          v0.16.0 README, install and first-certification guides, catalog,
+          v0.17.0 README, install and first-certification guides, catalog,
           certify-a-cluster docs, platform-detection, MCP and certification
           CLI references, metrics, deployment guide, CHANGELOG, and the
-          v0.16.0 release notes. It is not a lab write-up of a cluster I ran,
+          v0.17.0 release notes. It is not a lab write-up of a cluster I ran,
           and it is not a contribution recap.
         </p>
 
@@ -88,7 +88,7 @@
           The audience is platform and infrastructure teams that bring up,
           validate, or resell GPU clusters.
         </p>
-        <p>From the v0.16.0 README and release notes:</p>
+        <p>From the v0.17.0 README and release notes:</p>
         <ul>
           <li>A certification catalog with NCCL tests and multi-node training</li>
           <li>Platform and GPU architecture detection, including Akamai, B300, RTX PRO 6000 Blackwell, and Vera Rubin NVL72</li>
@@ -140,79 +140,43 @@
           <li>AWS B300 (<code>p6-b300.48xlarge</code>) override for <code>training/nemotron5-8b</code></li>
           <li>Mistral GB300 entries no longer force <code>NCCL_DMABUF_ENABLE=0</code></li>
           <li><code>nvcrectl workloadrun status -o json</code> writes <code>"failedNodes": []</code> when none failed</li>
+          <li>MPI launchers set both <code>OMPI_MCA_*</code> and <code>PRTE_MCA_*</code> hostfile and SSH args so Open MPI 5 starts ranks on the workers</li>
+          <li>GEMM harness image on <code>nvcr.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04</code>, scanned at the release tag alongside the controller</li>
         </ul>
 
-        <h2>What v0.16.0 actually runs</h2>
+        <h2>What v0.17.0 actually runs</h2>
         <p>
-          v0.16.0 is Latest (15 December 2026). The user-visible work is a
-          new GPU architecture, a custom GPU resource name on WorkloadRun,
-          and failure evidence that survives a worker retry.
+          v0.17.0 is Latest (21 December 2026). The user-visible work is
+          that multi-node MPI ranks start on the workers when the
+          launcher image ships Open MPI 5, and that the GPU burn-in
+          harness image clears its base CVEs.
         </p>
         <p>
-          Vera Rubin NVL72 is a recognized GPU architecture. A node reporting
-          <code>nvidia.com/gpu.product=NVIDIA-VR-NVL72</code> now resolves to
-          <code>vera-rubin-nvl72</code> instead of falling back as unknown
-          (#663, renamed from its working name in #671). The cost of not
-          recognizing it, from the changelog: every NCCL entry gates
-          its ComputeDomain on the architecture, so an unrecognized tray got
-          no IMEX channel, NCCL reported <code>MNNVL 0</code>, and cross-node
-          traffic fell back to TCP. <code>gpu-defaults.yaml</code> sizes the
-          tray at four GPUs and no NIC. <code>DefaultEnableMNNVL</code>
-          returns true for it. NIC resource auto-detection admits it, so a
-          site whose fabric does expose an RDMA device gets a request by
-          setting <code>mlnxPerNode</code>. The working name
-          <code>vr200</code> is not accepted.
+          A launcher on an image that ships Open MPI 5, such as
+          <code>nvcr.io/nvidia/pytorch:26.11-py3</code>, used to start
+          every rank inside the GPU-less launcher container. Open MPI 5
+          reads <code>PRTE_MCA_prte_default_hostfile</code> and
+          <code>PRTE_MCA_plm_ssh_args</code> rather than the
+          <code>OMPI_MCA_*</code> names Kubeflow Trainer supplies
+          (#678). Every MPI launcher now sets both: the three
+          multi-node communication entries, the AWS GB300 EFA and RoCE
+          runtime patches, and the launcher a WorkloadRun builds. Open
+          MPI 4 ignores the new names, so one entry works with either
+          major version. The troubleshooting doc says the visible
+          failure was the launcher failing within minutes with
+          <code>CUDA driver version is insufficient for CUDA runtime
+          version</code> while the workers were Ready.
         </p>
         <p>
-          A WorkloadRun can request a GPU resource other than
-          <code>nvidia.com/gpu</code>. <code>spec.gpuResourceName</code>
-          replaces that name on workload containers, so a run can target a
-          MIG profile such as <code>nvidia.com/mig-1g.10gb</code> or a
-          vendor-specific device name (#660). Nodes that cannot satisfy the
-          request at the resolved per-node count are excluded before the
-          Workflow is created. An explicit count in <code>spec.resources</code>
-          wins over the architecture default, including an explicit
-          <code>0</code>. Certification catalog entries are unchanged: they
-          still request <code>nvidia.com/gpu</code>.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/112-workloadrun-gpu-resource-name.md" target="_blank" rel="noopener noreferrer">ADR-112</a>
-          is the design.
-        </p>
-        <p>
-          A retrying worker’s failure evidence survives the retry. The
-          controller captures the first observed non-zero previous
-          termination of a non-MPI worker while its TrainJob is still
-          running, so the exit code and log marker stay in the report when
-          Kubernetes removes the worker after the retry limit (#653). A
-          successful retry or a checkpoint restart clears the early
-          observation. <code>Job.status.failureLog</code> gains an optional
-          <code>containerID</code> naming the terminated container instance;
-          log recovery completes an existing record only while that ID still
-          matches.
-        </p>
-        <p>
-          AWS B300 (<code>p6-b300.48xlarge</code>) now has a
-          <code>training/nemotron5-8b</code> override: 16 EFA devices per
-          worker, the H100 EFA transport env plus
-          <code>NCCL_NET_PLUGIN=ofi</code>, and NGC PyTorch
-          <code>26.04-py3</code> pinned by digest (#629).
-          <code>ATTENTION_BACKEND</code> for this entry on AWS B300 is
-          <code>auto</code>, as on AWS H100. Mistral GB300 entries no longer
-          force <code>NCCL_DMABUF_ENABLE=0</code> (#662); NCCL keeps its
-          default of enabled and turns DMA-BUF off itself on a node that
-          reports it unsupported. <code>nvcrectl workloadrun status -o json</code>
-          writes <code>"failedNodes": []</code> when a run recorded no failed
-          node, instead of omitting the key (#647). If the failed-nodes
-          ConfigMap cannot be read, the command exits with an error instead
-          of reporting none.
-        </p>
-        <p>
-          Images and binaries are built with Go 1.27.5 and
-          <code>golang.org/x/net</code> v0.65.0 (#669). The controller
-          image’s runtime base is
-          <code>nvcr.io/nvidia/distroless/static:v4.2.3</code>.
-          <code>nvcrectl</code> builds against the
-          <code>modelcontextprotocol/go-sdk</code> v1.9.1 library, up from
-          v1.9.0.
+          The GPU burn-in harness
+          (<code>compute/cutlass-gemm</code>) moves its base to
+          <code>nvcr.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04</code>,
+          which carries the openssl, apt, and gnupg fixes that clear
+          twenty High-severity Ubuntu findings, and the runtime stage
+          upgrades glibc and shadow (#681). The CUDA 13.0 floor that
+          B300’s native <code>sm_103</code> support needs is unchanged.
+          The harness release image is now scanned at the release tag
+          alongside the controller image.
         </p>
         <p>
           The catalog still has nine categories. How Certification /
@@ -221,6 +185,30 @@
           would install it, with the CRDs chart beside the controller
           chart if I manage Helm myself. Air-gapped installs still have
           a second image to mirror: the CUTLASS GEMM harness.
+        </p>
+        <p>
+          What v0.16.0 already shipped still applies:
+          Vera Rubin NVL72 is a recognized GPU architecture
+          (<code>vera-rubin-nvl72</code> from product
+          <code>NVIDIA-VR-NVL72</code>; #663, renamed from its working
+          name in #671). A WorkloadRun can request a GPU resource other
+          than <code>nvidia.com/gpu</code> with
+          <code>spec.gpuResourceName</code> (#660). A retrying worker
+          keeps its first non-zero exit and log marker after Kubernetes
+          removes the pod (#653). AWS B300
+          (<code>p6-b300.48xlarge</code>) has a
+          <code>training/nemotron5-8b</code> override (#629). Mistral
+          GB300 entries no longer force
+          <code>NCCL_DMABUF_ENABLE=0</code> (#662).
+          <code>nvcrectl workloadrun status -o json</code> writes
+          <code>"failedNodes": []</code> when none failed (#647).
+          Images and binaries are built with Go 1.27.5 and
+          <code>golang.org/x/net</code> v0.65.0 (#669). The controller
+          image’s runtime base is
+          <code>nvcr.io/nvidia/distroless/static:v4.2.3</code>.
+          <code>nvcrectl</code> builds against the
+          <code>modelcontextprotocol/go-sdk</code> v1.9.1 library, up from
+          v1.9.0.
         </p>
         <p>
           What v0.15.0 already shipped still applies:
@@ -286,7 +274,7 @@
           launcher included, and rebuilt with Go 1.27.3.
         </p>
 
-        <div class="table-wrap" role="region" aria-label="v0.16.0 certification catalog" tabindex="0">
+        <div class="table-wrap" role="region" aria-label="v0.17.0 certification catalog" tabindex="0">
           <table>
             <thead>
               <tr>
@@ -358,7 +346,7 @@
           <code>run --cert-file</code> refuse the file before submitting
           it. The spec is immutable, so fix the file and re-create the
           Certification.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/105-kubernetes-floor-and-crd-cel-cost-budget.md" target="_blank" rel="noopener noreferrer">ADR-105</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/105-kubernetes-floor-and-crd-cel-cost-budget.md" target="_blank" rel="noopener noreferrer">ADR-105</a>
           is the design.
         </p>
 
@@ -369,7 +357,7 @@
           GPU under load concurrently for the whole soak and reports a
           result row per GPU per sample, so a thermally throttled eighth
           GPU is named rather than averaged away.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/091-compute-gemm-catalog-entry.md" target="_blank" rel="noopener noreferrer">ADR-091</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/091-compute-gemm-catalog-entry.md" target="_blank" rel="noopener noreferrer">ADR-091</a>
           is the design.
         </p>
         <p>
@@ -396,7 +384,13 @@
           and the catalog still resolves the tag from the release’s own
           version, so a certification needs nothing pinned by hand.
           Air-gapped and mirrored installs have a second image to copy.
-          The v0.16.0 release body names that image and its digests.
+          The v0.17.0 release body names that image and its digests.
+          From v0.17.0 the harness base is
+          <code>nvcr.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04</code>,
+          the runtime stage upgrades glibc and shadow, and the release
+          image is scanned at the release tag alongside the controller
+          (#681). The CUDA 13.0 floor that B300’s native
+          <code>sm_103</code> support needs is unchanged.
         </p>
 
         <p>
@@ -500,7 +494,7 @@
           The shared profile is split at the point GB300 diverges from it, so
           every existing consumer renders the same names and values, and six
           duplicate pairs disappear.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/100-catalog-env-fragment-ownership.md" target="_blank" rel="noopener noreferrer">ADR-100</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/100-catalog-env-fragment-ownership.md" target="_blank" rel="noopener noreferrer">ADR-100</a>
           is the contract.
         </p>
 
@@ -509,7 +503,7 @@
             <thead>
               <tr>
                 <th>Detection</th>
-                <th>Values in v0.16.0</th>
+                <th>Values in v0.17.0</th>
               </tr>
             </thead>
             <tbody>
@@ -543,7 +537,7 @@
 
         <h2>Certifiable platforms</h2>
         <p>
-          v0.7.0 added three places to certify that remain in v0.16.0: Nscale
+          v0.7.0 added three places to certify that remain in v0.17.0: Nscale
           NKS, x86 HGX B300, and OCI GB200. OCI GB300, GCP H100 image
           selection, and on-prem HGX B200 ship in that same set. v0.9.0
           added AWS RTX PRO 6000 on <code>g7e</code> over EFA, AWS B300
@@ -576,7 +570,7 @@
           detected Nscale from <code>openstack://</code> plus an
           <code>nscale.com/rdmashare</code> allocatable; that path is gone, so
           those nodes now get on-prem overlays. Detail is in
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/085-nscale-nks-dra-support.md" target="_blank" rel="noopener noreferrer">ADR-085</a>.
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/085-nscale-nks-dra-support.md" target="_blank" rel="noopener noreferrer">ADR-085</a>.
         </p>
         <p>
           The x86 HGX B300 architecture is <code>b300</code>, product label
@@ -594,7 +588,7 @@
           emit a Warning, reason <code>GPUArchitectureDefaults</code>, and
           every <code>nvcrectl</code> render path plus
           <code>nvcrectl cluster info</code> print the same message.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/094-hgx-b300-architecture-and-onprem-nic-override.md" target="_blank" rel="noopener noreferrer">ADR-094</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/094-hgx-b300-architecture-and-onprem-nic-override.md" target="_blank" rel="noopener noreferrer">ADR-094</a>
           is the design.
         </p>
         <p>
@@ -604,7 +598,7 @@
           <code>k8s.v1.cni.cncf.io/networks</code> annotation instead of
           rendering a count of zero. A site that runs the SR-IOV device plugin
           sets its own count.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/087-mlnx-per-node-zero-opt-out.md" target="_blank" rel="noopener noreferrer">ADR-087</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/087-mlnx-per-node-zero-opt-out.md" target="_blank" rel="noopener noreferrer">ADR-087</a>
           is the opt-out. The five NCCL entries and both Nemotron training
           entries render the RoCEv2 GID index those queue pairs need
           (<code>NCCL_IB_GID_INDEX=3</code>, and
@@ -615,7 +609,7 @@
           per category under <code>options</code>. That mounts the directory
           and runs the worker privileged; unset still means
           <code>devicePlugin</code>.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/088-oci-gb200-roce-and-rdma-device-access.md" target="_blank" rel="noopener noreferrer">ADR-088</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/088-oci-gb200-roce-and-rdma-device-access.md" target="_blank" rel="noopener noreferrer">ADR-088</a>
           covers the mount.
         </p>
         <p>
@@ -654,7 +648,7 @@
           <code>mlnxPerNode: 0</code>.
           <code>rdmaDeviceAccess: hostPath</code> on its own still
           requests the NICs and does not skip detection.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/103-oci-rdma-network-detection.md" target="_blank" rel="noopener noreferrer">ADR-103</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/103-oci-rdma-network-detection.md" target="_blank" rel="noopener noreferrer">ADR-103</a>
           is the design.
         </p>
         <p>
@@ -686,7 +680,7 @@
           no dedicated AWS RTX override. The docs say live validation
           covers full eight-GPU <code>g7e.48xlarge</code> workers, not
           the smaller shapes. I did not run that cell.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/109-aws-rtxpro6000-overlays.md" target="_blank" rel="noopener noreferrer">ADR-109</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/109-aws-rtxpro6000-overlays.md" target="_blank" rel="noopener noreferrer">ADR-109</a>
           is the design.
         </p>
         <p>
@@ -737,7 +731,7 @@
           ResourceSlices; conflicting or partial signals keep the RoCE
           default with a <code>FabricDetection</code> event. Every other
           target renders as before.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/110-fabric-selection.md" target="_blank" rel="noopener noreferrer">ADR-110</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/110-fabric-selection.md" target="_blank" rel="noopener noreferrer">ADR-110</a>
           is the design.
         </p>
         <p>
@@ -757,7 +751,7 @@
           The hardware-qualified run in the docs used two nodes with
           one GPU each; multi-GPU nodes are not yet qualified. I did
           not run that cluster.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/101-akamai-rtxpro6000-tcp.md" target="_blank" rel="noopener noreferrer">ADR-101</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/101-akamai-rtxpro6000-tcp.md" target="_blank" rel="noopener noreferrer">ADR-101</a>
           is the design.
         </p>
         <p>
@@ -865,7 +859,7 @@ WorkloadRun   ──one Workflow from inline spec──────▶ Workflow
           Each Job seals the counts it produced before writing its first
           shard, so a short result set is distinguishable from a complete
           one.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/090-component-result-sharding.md" target="_blank" rel="noopener noreferrer">ADR-090</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/090-component-result-sharding.md" target="_blank" rel="noopener noreferrer">ADR-090</a>
           is the contract.
         </p>
         <p>
@@ -922,7 +916,7 @@ WorkloadRun   ──one Workflow from inline spec──────▶ Workflow
           hint naming <code>testScale: diagnose</code>, which bisects the
           group to separate a node-local fault from one on the path between
           nodes.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/099-failed-node-attribution-relay.md" target="_blank" rel="noopener noreferrer">ADR-099</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/099-failed-node-attribution-relay.md" target="_blank" rel="noopener noreferrer">ADR-099</a>
           is the design.
         </p>
         <p>
@@ -979,7 +973,7 @@ WorkloadRun   ──one Workflow from inline spec──────▶ Workflow
           with a <code>net</code> token over the pairs in list order,
           so two categories that differ only in attachments do not
           share a Workflow.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/104-network-attachments.md" target="_blank" rel="noopener noreferrer">ADR-104</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/104-network-attachments.md" target="_blank" rel="noopener noreferrer">ADR-104</a>
           is the contract.
         </p>
 
@@ -1021,9 +1015,9 @@ WorkloadRun   ──one Workflow from inline spec──────▶ Workflow
           now travels onto the pods as a required node affinity, with an
           <code>nvidia.com/gpu.product</code> <code>In</code> term built from
           the products discovery kept.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/089-unpinned-single-job-placement.md" target="_blank" rel="noopener noreferrer">ADR-089</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/089-unpinned-single-job-placement.md" target="_blank" rel="noopener noreferrer">ADR-089</a>
           is the contract; the
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/getting-started/workloadrun-quick-start.md" target="_blank" rel="noopener noreferrer">WorkloadRun quick start</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/getting-started/workloadrun-quick-start.md" target="_blank" rel="noopener noreferrer">WorkloadRun quick start</a>
           shows the single-job YAML.
         </p>
 
@@ -1056,7 +1050,7 @@ WorkloadRun   ──one Workflow from inline spec──────▶ Workflow
           <code>InsufficientGPUCapacity</code> warning. Certification
           catalog entries are out of scope: they still request
           <code>nvidia.com/gpu</code>.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/112-workloadrun-gpu-resource-name.md" target="_blank" rel="noopener noreferrer">ADR-112</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/112-workloadrun-gpu-resource-name.md" target="_blank" rel="noopener noreferrer">ADR-112</a>
           is the contract.
         </p>
 
@@ -1167,7 +1161,7 @@ spec:
           <code>networkAttachments</code>), so a
           rendered name matches what the controller creates. Full detail is in
           the
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/certify-a-cluster.md" target="_blank" rel="noopener noreferrer">certify-a-cluster</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/certify-a-cluster.md" target="_blank" rel="noopener noreferrer">certify-a-cluster</a>
           guide.
         </p>
         <p>
@@ -1243,7 +1237,7 @@ spec:
           <code>env</code> wins over <code>enableMNNVL</code>, because that
           field interpolates into an ordinary catalog value before
           <code>env</code> runs.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/097-certification-category-env.md" target="_blank" rel="noopener noreferrer">ADR-097</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/097-certification-category-env.md" target="_blank" rel="noopener noreferrer">ADR-097</a>
           is the design.
         </p>
 
@@ -1304,7 +1298,7 @@ spec:
         <pre><code>kubectl nvcre setup init \
   --chart-ref oci://registry.example.com/mirror/cluster-readiness-engine \
   --trainer-chart-ref oci://registry.example.com/mirror/kubeflow-trainer \
-  --image registry.example.com/mirror/manager:v0.16.0</code></pre>
+  --image registry.example.com/mirror/manager:v0.17.0</code></pre>
         <p>
           <code>--chart-ref</code> is used for the release install and for
           CRD extraction (<code>helm show crds</code>). The mirror must still
@@ -1391,8 +1385,24 @@ spec:
           Loopback NCCL categories are single-node and have no sshd bootstrap.
           AWS H100/GB200 (nccl-tests) and AWS GB300 (command replacement)
           already skip the install.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/093-mpi-worker-sshd-capability-and-session-probe.md" target="_blank" rel="noopener noreferrer">ADR-093</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/093-mpi-worker-sshd-capability-and-session-probe.md" target="_blank" rel="noopener noreferrer">ADR-093</a>
           is the design.
+        </p>
+        <p>
+          From v0.17.0 every MPI launcher also sets
+          <code>PRTE_MCA_prte_default_hostfile</code> and
+          <code>PRTE_MCA_plm_ssh_args</code> beside the
+          <code>OMPI_MCA_*</code> names Kubeflow Trainer already
+          supplies (#678). Open MPI 5 reads the PRTE names; Open MPI 4
+          ignores them. Without them, a launcher on
+          <code>nvcr.io/nvidia/pytorch:26.11-py3</code> started every
+          rank in the GPU-less launcher pod. The troubleshooting doc
+          records the visible failure as
+          <code>CUDA driver version is insufficient for CUDA runtime
+          version</code> while the workers stayed Ready. The three
+          multi-node communication entries, the AWS GB300 EFA and RoCE
+          runtime patches, and the launcher a WorkloadRun builds all
+          carry both names.
         </p>
         <p>
           On the <code>mpi</code> framework a WorkloadRun’s
@@ -1464,16 +1474,16 @@ spec:
           log. A Certification that passes here says nothing about CUDA,
           bandwidth, goodput, or DCGM. Those still need hardware. The design
           is
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/096-mokka-local-environment-and-uat-runtime-lane.md" target="_blank" rel="noopener noreferrer">ADR-096</a>;
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/096-mokka-local-environment-and-uat-runtime-lane.md" target="_blank" rel="noopener noreferrer">ADR-096</a>;
           the
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/run-locally-without-gpus.md" target="_blank" rel="noopener noreferrer">run locally without GPUs</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/run-locally-without-gpus.md" target="_blank" rel="noopener noreferrer">run locally without GPUs</a>
           guide is the walkthrough. I did not run that cluster.
         </p>
 
         <h2>How to run it</h2>
         <p>
           The steps below follow the official README quickstart and
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/getting-started/first-certification.md" target="_blank" rel="noopener noreferrer">Your first certification</a>.
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/getting-started/first-certification.md" target="_blank" rel="noopener noreferrer">Your first certification</a>.
           Plan for roughly 30 to 60 minutes; most of that is the workload.
         </p>
 
@@ -1546,14 +1556,14 @@ spec:
 
         <h3>1. Install the CLI</h3>
         <p>
-          v0.16.0 artifacts are signed with Sigstore and carry SLSA provenance.
+          v0.17.0 artifacts are signed with Sigstore and carry SLSA provenance.
           The release verify gate refuses a <code>cosign_version</code> below
           v3.1.3. Preferred path: download the installer with its Sigstore
           bundle, verify with cosign, then run it pinned to the tag. Digests
           and exact cosign identity strings live on the
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0 release</a>.
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0 release</a>.
         </p>
-        <pre><code>REL=https://github.com/NVIDIA/cluster-readiness-engine/releases/download/v0.16.0
+        <pre><code>REL=https://github.com/NVIDIA/cluster-readiness-engine/releases/download/v0.17.0
 
 curl -fsSLO "${REL}/installer"
 curl -fsSLO "${REL}/installer.sigstore.json"
@@ -1561,11 +1571,11 @@ curl -fsSLO "${REL}/installer.sigstore.json"
 cosign verify-blob-attestation \
   --bundle installer.sigstore.json \
   --type https://slsa.dev/provenance/v1 \
-  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.16.0" \
+  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.17.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   installer
 
-bash installer -v v0.16.0</code></pre>
+bash installer -v v0.17.0</code></pre>
         <p>
           Piping <code>releases/latest</code> or a pin-by-tag installer into
           bash still works, but it is weaker: the script runs before anything
@@ -1576,7 +1586,7 @@ bash installer -v v0.16.0</code></pre>
 curl -fsSL https://github.com/NVIDIA/cluster-readiness-engine/releases/latest/download/installer | bash
 
 # weaker: pin by tag, still pipes into bash
-curl -fsSL https://github.com/NVIDIA/cluster-readiness-engine/releases/download/v0.16.0/installer | bash -s -- -v v0.16.0</code></pre>
+curl -fsSL https://github.com/NVIDIA/cluster-readiness-engine/releases/download/v0.17.0/installer | bash -s -- -v v0.17.0</code></pre>
         <p>
           The installer puts <code>nvcrectl</code> on your <code>$PATH</code> and
           creates a <code>kubectl-nvcre</code> symlink, so both
@@ -1629,7 +1639,7 @@ kubectl nvcre setup status</code></pre>
           <code>--auto-approve</code> too, preflight prints the paths and
           sources of the values the release will be given, without their
           contents.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/098-setup-init-chart-values.md" target="_blank" rel="noopener noreferrer">ADR-098</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/098-setup-init-chart-values.md" target="_blank" rel="noopener noreferrer">ADR-098</a>
           is the contract.
         </p>
         <pre><code>kubectl nvcre setup init \
@@ -1637,17 +1647,17 @@ kubectl nvcre setup status</code></pre>
   --set manager.resources.limits.memory=8Gi</code></pre>
         <p>
           Prefer Helm and want an explicit pin to this release’s chart digest.
-          The v0.16.0 signature covers digest
-          <code>sha256:68dabb8bf3a8d3d1a0c4a955bda703a34a5cf28dffc2a928f3786c5927cfa90e</code>
+          The v0.17.0 signature covers digest
+          <code>sha256:13066c6637bcdf4797906f6c72ed65588264b0e4d869b485e0e06402e5d40d59</code>
           at <code>ghcr.io/nvidia/cluster-readiness-engine</code>. The version
           tag is mutable, so verify and install the same digest:
         </p>
         <pre><code>CHART=ghcr.io/nvidia/cluster-readiness-engine
-DIGEST=sha256:68dabb8bf3a8d3d1a0c4a955bda703a34a5cf28dffc2a928f3786c5927cfa90e
+DIGEST=sha256:13066c6637bcdf4797906f6c72ed65588264b0e4d869b485e0e06402e5d40d59
 
 # 1. Verify the chart. Requires cosign; the package is public, so no login is needed.
 cosign verify \
-  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.16.0" \
+  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.17.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   "${CHART}@${DIGEST}"
 
@@ -1656,7 +1666,7 @@ helm pull "oci://${CHART}@${DIGEST}"
 helm install nvcre ./cluster-readiness-engine@${DIGEST/:/-}.tgz \
   --namespace nvcre --create-namespace</code></pre>
         <p>
-          <code>helm install --version v0.16.0</code> resolves the tag at
+          <code>helm install --version v0.17.0</code> resolves the tag at
           install time, which is not provably the digest you verified.
           <code>helm install --verify</code> looks for a PGP
           <code>.prov</code> file; this project publishes none.
@@ -1673,18 +1683,18 @@ helm install nvcre ./cluster-readiness-engine@${DIGEST/:/-}.tgz \
           for first installs (<code>crds.enabled</code>). Install the
           CRDs chart first, then the main chart with
           <code>crds.enabled=false</code>, and upgrade in that same
-          order. The v0.16.0 CRDs-chart digest is
-          <code>sha256:b84e4e9150d63812696adc2ee3892535a6217314fc4d1a676df1e9dc2f54bdfa</code>.
+          order. The v0.17.0 CRDs-chart digest is
+          <code>sha256:a0ce5d3e9f3f938ffe1309b056263f0d846d86f025b8c595049c4493beb21b9c</code>.
           In the main chart the CRDs moved from <code>crds/</code> to the
           <code>crds</code> subchart, <code>charts/crds/crds/</code>.
           <code>helm show crds</code> returns them as before; tooling that
           reads <code>crds/</code> from the unpacked chart must switch to it.
         </p>
         <pre><code>CRDS_CHART=ghcr.io/nvidia/cluster-readiness-engine-crds
-CRDS_DIGEST=sha256:b84e4e9150d63812696adc2ee3892535a6217314fc4d1a676df1e9dc2f54bdfa
+CRDS_DIGEST=sha256:a0ce5d3e9f3f938ffe1309b056263f0d846d86f025b8c595049c4493beb21b9c
 
 cosign verify \
-  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.16.0" \
+  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.17.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   "${CRDS_CHART}@${CRDS_DIGEST}"</code></pre>
         <p>
@@ -1694,16 +1704,16 @@ cosign verify \
           the release sets <code>crds.enabled=false</code>, it leaves
           them alone. If a release that owns an NVCRE CRD is failed,
           pending, or unreadable, init stops before the deps phase.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/107-crds-chart.md" target="_blank" rel="noopener noreferrer">ADR-107</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/107-crds-chart.md" target="_blank" rel="noopener noreferrer">ADR-107</a>
           is the design.
         </p>
         <p>
           The controller image is
-          <code>ghcr.io/nvidia/cluster-readiness-engine/manager:v0.16.0</code>.
+          <code>ghcr.io/nvidia/cluster-readiness-engine/manager:v0.17.0</code>.
           This release signed these exact digests; pin the index rather than
           the tag:
         </p>
-        <div class="table-wrap" role="region" aria-label="v0.16.0 controller image digests" tabindex="0">
+        <div class="table-wrap" role="region" aria-label="v0.17.0 controller image digests" tabindex="0">
           <table>
             <thead>
               <tr>
@@ -1714,24 +1724,24 @@ cosign verify \
             <tbody>
               <tr>
                 <td>index (multi-platform)</td>
-                <td><code>sha256:a4c7661e3f72c319e661d139bf3b6495376f5cf3af627450923df352765aa97e</code></td>
+                <td><code>sha256:cd898659a511f3e10f1549a612eb8c8307e2eac4600ca84506e614a920a4fd08</code></td>
               </tr>
               <tr>
                 <td><code>linux/amd64</code></td>
-                <td><code>sha256:015b20cc0f291edcda2dd743c5f1faff889dbf074255046fe1a203b1754d13c2</code></td>
+                <td><code>sha256:9c427b2000f96624473d6ff0bbed1308e9e7090c6dafd7e3b2c5dc0deff12012</code></td>
               </tr>
               <tr>
                 <td><code>linux/arm64</code></td>
-                <td><code>sha256:7e144a1dae979b144a320ca448e3414f70bdf188d9337101ce88bbdfbc99d0a9</code></td>
+                <td><code>sha256:4329c650d80a95357cb2eddea541cde0a42e800a07e0f5bc16a816a9bd04605c</code></td>
               </tr>
             </tbody>
           </table>
         </div>
         <pre><code>IMAGE=ghcr.io/nvidia/cluster-readiness-engine/manager
-INDEX=sha256:a4c7661e3f72c319e661d139bf3b6495376f5cf3af627450923df352765aa97e
+INDEX=sha256:cd898659a511f3e10f1549a612eb8c8307e2eac4600ca84506e614a920a4fd08
 
 cosign verify \
-  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.16.0" \
+  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.17.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   "${IMAGE}@${INDEX}"</code></pre>
         <p>
@@ -1744,7 +1754,7 @@ cosign verify \
           rather than cross-compiled, because <code>nvcc</code> builds for
           the host. Pin the index digest rather than the tag:
         </p>
-        <div class="table-wrap" role="region" aria-label="v0.16.0 GEMM harness image digests" tabindex="0">
+        <div class="table-wrap" role="region" aria-label="v0.17.0 GEMM harness image digests" tabindex="0">
           <table>
             <thead>
               <tr>
@@ -1755,35 +1765,35 @@ cosign verify \
             <tbody>
               <tr>
                 <td>index (multi-platform)</td>
-                <td><code>sha256:2cb09385d87812df4c13b6466bce778dc707570da985486c8eaee3a08db96a72</code></td>
+                <td><code>sha256:5ca90883a6a5bcff8f69777610a4813d08707f049c270eeb498cee40bcd59679</code></td>
               </tr>
               <tr>
                 <td><code>linux/amd64</code></td>
-                <td><code>sha256:a098d1372d61448bbe587bf9ac351dea6b8761affcfa0980807ad0bf1cd14822</code></td>
+                <td><code>sha256:b550f572f3688263ba3e29b0d68b50e0197ef599163dcecb560a6a90a73ad288</code></td>
               </tr>
               <tr>
                 <td><code>linux/arm64</code></td>
-                <td><code>sha256:e1d0fd61bb234af6500e111e00ed3b79dad2fe22ca1e80f31d9a3ef03120dd69</code></td>
+                <td><code>sha256:59ba9f6dd0afa29a2afd4c8083a866553836ba5ae50aba3702de01274addcb7e</code></td>
               </tr>
             </tbody>
           </table>
         </div>
         <pre><code>IMAGE=ghcr.io/nvidia/cluster-readiness-engine/cutlass-gemm
-INDEX=sha256:2cb09385d87812df4c13b6466bce778dc707570da985486c8eaee3a08db96a72
+INDEX=sha256:5ca90883a6a5bcff8f69777610a4813d08707f049c270eeb498cee40bcd59679
 
 cosign verify \
-  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.16.0" \
+  --certificate-identity "https://github.com/NVIDIA/cluster-readiness-engine/.github/workflows/attest.yml@refs/tags/v0.17.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   "${IMAGE}@${INDEX}"</code></pre>
         <p>
           To require that same signature and SLSA provenance at admit time,
           this release still ships two samples under
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.16.0/config/samples/policy" target="_blank" rel="noopener noreferrer"><code>config/samples/policy/</code></a>:
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.17.0/config/samples/policy" target="_blank" rel="noopener noreferrer"><code>config/samples/policy/</code></a>:
           a Kyverno <code>ImageValidatingPolicy</code> and a Sigstore
           policy-controller <code>ClusterImagePolicy</code>. Both check the
           controller image before a Pod is admitted, and both pin the
           certificate identity to
-          <code>attest.yml@refs/tags/v0.16.0</code>. From v0.4.0 onward, the
+          <code>attest.yml@refs/tags/v0.17.0</code>. From v0.4.0 onward, the
           attest self-test is gated to <code>main</code>, and
           <code>attest.yml</code> refuses <code>allow_untagged</code> on a
           release tag. Release-path tests still refuse a weakened
@@ -1803,7 +1813,7 @@ cosign verify \
           resource outside NVCRE’s API group only in namespaces with a
           RoleBinding <code>nvcre-manager-run</code> to
           <code>nvcre-run-role</code>. <code>rbac.runNamespaces</code> renders
-          that binding for long-lived namespaces. v0.16.0 still defaults
+          that binding for long-lived namespaces. v0.17.0 still defaults
           to <code>cluster</code>. The chart still says the default
           becomes <code>namespaced</code> in a later minor; to keep
           today’s grant then, set <code>rbac.scope: cluster</code>
@@ -1831,7 +1841,7 @@ cosign verify \
           writes the RoleBinding for runs that do not go through
           <code>nvcrectl</code>. Under <code>rbac.scope: cluster</code>
           nothing changes.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/092-per-namespace-controller-rbac.md" target="_blank" rel="noopener noreferrer">ADR-092</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/092-per-namespace-controller-rbac.md" target="_blank" rel="noopener noreferrer">ADR-092</a>
           is the design.
         </p>
 
@@ -1936,7 +1946,7 @@ cosign verify \
           <code>[]</code> rather than <code>null</code> for a
           Certification with no category status yet and for a run where
           no node failed (#638).
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/108-junit-certification-reports.md" target="_blank" rel="noopener noreferrer">ADR-108</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/108-junit-certification-reports.md" target="_blank" rel="noopener noreferrer">ADR-108</a>
           is the design.
         </p>
         <p>
@@ -2047,7 +2057,7 @@ spec:
         <p>
           The same NCCL WorkloadRun, plus a multi-category Certification, also
           live as runnable files under
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.16.0/examples" target="_blank" rel="noopener noreferrer"><code>examples/</code></a>.
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.17.0/examples" target="_blank" rel="noopener noreferrer"><code>examples/</code></a>.
         </p>
         <p>
           <code>WorkloadRun.spec.env</code> values survive platform overrides
@@ -2095,7 +2105,7 @@ spec:
           Cluster access uses the kubeconfig of whoever launches the server.
           The server holds no credentials of its own. Full flag and RBAC
           detail is in the
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/cli-reference/mcp.md" target="_blank" rel="noopener noreferrer">MCP CLI reference</a>.
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/cli-reference/mcp.md" target="_blank" rel="noopener noreferrer">MCP CLI reference</a>.
         </p>
 
         <h3>Cleanup</h3>
@@ -2110,7 +2120,19 @@ kubectl nvcre setup reset</code></pre>
 
         <h2>Metrics, scale, and breaking changes</h2>
         <p>
-          Short upgrade note from the v0.16.0 release notes.
+          Short upgrade note from the v0.17.0 release notes.
+          Multi-node MPI runs start their ranks on the workers when the
+          launcher image ships Open MPI 5. Every MPI launcher sets both
+          the <code>OMPI_MCA_*</code> and <code>PRTE_MCA_*</code>
+          hostfile and SSH args (#678). The GPU burn-in harness image
+          moves to
+          <code>nvcr.io/nvidia/cuda:13.5.1-runtime-ubuntu24.04</code>,
+          clearing twenty High-severity Ubuntu findings, and the
+          release image is scanned at the release tag alongside the
+          controller (#681).
+        </p>
+        <p>
+          What v0.16.0 already shipped still applies.
           Vera Rubin NVL72 is a recognized architecture
           (<code>vera-rubin-nvl72</code>). A WorkloadRun can set
           <code>spec.gpuResourceName</code> instead of
@@ -2259,7 +2281,7 @@ kubectl nvcre setup reset</code></pre>
           about 80,000 Pods, which OOMKilled it at the 1Gi default. New
           metrics: <code>nvcre_pod_reads_total</code> and
           <code>nvcre_unscoped_cache_reads_total</code>.
-          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/102-scoped-pod-cache.md" target="_blank" rel="noopener noreferrer">ADR-102</a>
+          <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/102-scoped-pod-cache.md" target="_blank" rel="noopener noreferrer">ADR-102</a>
           is the design. The release notes say an NCCL launcher that
           failed deterministically crash-looped for about seven minutes
           before the Job reported <code>WorkloadFailed</code>, with
@@ -2334,7 +2356,7 @@ kubectl nvcre setup reset</code></pre>
             <code>rbac.scope: cluster</code> keeps today’s grant, except that
             unused <code>list</code>/<code>watch</code> verbs are dropped and
             <code>get</code> on Namespaces plus <code>create</code> on
-            SelfSubjectAccessReviews are added. v0.16.0 still defaults to
+            SelfSubjectAccessReviews are added. v0.17.0 still defaults to
             <code>cluster</code>.
           </li>
         </ul>
@@ -2356,8 +2378,12 @@ kubectl nvcre setup reset</code></pre>
             <a href="https://github.com/NVIDIA/cluster-readiness-engine" target="_blank" rel="noopener noreferrer">NVIDIA/cluster-readiness-engine</a>
           </li>
           <li>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.17.0" target="_blank" rel="noopener noreferrer">v0.17.0 release</a>
+            (21 December 2026, Latest)
+          </li>
+          <li>
             <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.16.0" target="_blank" rel="noopener noreferrer">v0.16.0 release</a>
-            (15 December 2026, Latest)
+            (15 December 2026)
           </li>
           <li>
             <a href="https://github.com/NVIDIA/cluster-readiness-engine/releases/tag/v0.15.0" target="_blank" rel="noopener noreferrer">v0.15.0 release</a>
@@ -2400,157 +2426,157 @@ kubectl nvcre setup reset</code></pre>
             (19 October 2026)
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/README.md" target="_blank" rel="noopener noreferrer">README (v0.16.0)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/README.md" target="_blank" rel="noopener noreferrer">README (v0.17.0)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/CHANGELOG.md" target="_blank" rel="noopener noreferrer">CHANGELOG.md</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/CHANGELOG.md" target="_blank" rel="noopener noreferrer">CHANGELOG.md</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.16.0/examples" target="_blank" rel="noopener noreferrer">examples/ (runnable Certification and WorkloadRun)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.17.0/examples" target="_blank" rel="noopener noreferrer">examples/ (runnable Certification and WorkloadRun)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.16.0/config/samples/policy" target="_blank" rel="noopener noreferrer">Admission-policy samples (Kyverno, Sigstore policy-controller)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/tree/v0.17.0/config/samples/policy" target="_blank" rel="noopener noreferrer">Admission-policy samples (Kyverno, Sigstore policy-controller)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/getting-started/first-certification.md" target="_blank" rel="noopener noreferrer">Your first certification</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/getting-started/first-certification.md" target="_blank" rel="noopener noreferrer">Your first certification</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/certify-a-cluster.md" target="_blank" rel="noopener noreferrer">Certify a cluster (incl. gang scheduling)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/certify-a-cluster.md" target="_blank" rel="noopener noreferrer">Certify a cluster (incl. gang scheduling)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/operations/deployment.md" target="_blank" rel="noopener noreferrer">Deployment (CRDs chart, air-gapped installs, sourceRepo)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/operations/deployment.md" target="_blank" rel="noopener noreferrer">Deployment (CRDs chart, air-gapped installs, sourceRepo)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/cli-reference/mcp.md" target="_blank" rel="noopener noreferrer">nvcrectl mcp (read-only MCP server)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/cli-reference/mcp.md" target="_blank" rel="noopener noreferrer">nvcrectl mcp (read-only MCP server)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/cli-reference/certification.md" target="_blank" rel="noopener noreferrer">nvcrectl certification (incl. --junit-file, --results-bundle, --fabric, --network-attachments, --gpu-arch)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/cli-reference/certification.md" target="_blank" rel="noopener noreferrer">nvcrectl certification (incl. --junit-file, --results-bundle, --fabric, --network-attachments, --gpu-arch)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/getting-started/workloadrun-quick-start.md" target="_blank" rel="noopener noreferrer">WorkloadRun quick start (Unpinned placement)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/getting-started/workloadrun-quick-start.md" target="_blank" rel="noopener noreferrer">WorkloadRun quick start (Unpinned placement)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/operations/metrics.md" target="_blank" rel="noopener noreferrer">Prometheus metrics (status gauges, scoped pod-cache counters)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/operations/metrics.md" target="_blank" rel="noopener noreferrer">Prometheus metrics (status gauges, scoped pod-cache counters)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/api-reference/certification.md" target="_blank" rel="noopener noreferrer">Certification API (fabric, gemmFloorTFLOPS, nicResourceName, networkAttachments, env, dcgmHost, gangScheduler)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/api-reference/certification.md" target="_blank" rel="noopener noreferrer">Certification API (fabric, gemmFloorTFLOPS, nicResourceName, networkAttachments, env, dcgmHost, gangScheduler)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/api-reference/workloadrun.md" target="_blank" rel="noopener noreferrer">WorkloadRun API (gpuResourceName, placement, networkAttachments, MPI volumes)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/api-reference/workloadrun.md" target="_blank" rel="noopener noreferrer">WorkloadRun API (gpuResourceName, placement, networkAttachments, MPI volumes)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/081-cordoned-node-selection.md" target="_blank" rel="noopener noreferrer">ADR-081: cordoned node selection</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/081-cordoned-node-selection.md" target="_blank" rel="noopener noreferrer">ADR-081: cordoned node selection</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/082-gpu-architecture-resourceslice-fallback.md" target="_blank" rel="noopener noreferrer">ADR-082: GPU architecture from DRA ResourceSlices</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/082-gpu-architecture-resourceslice-fallback.md" target="_blank" rel="noopener noreferrer">ADR-082: GPU architecture from DRA ResourceSlices</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/084-mcp-server.md" target="_blank" rel="noopener noreferrer">ADR-084: read-only MCP server</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/084-mcp-server.md" target="_blank" rel="noopener noreferrer">ADR-084: read-only MCP server</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/085-nscale-nks-dra-support.md" target="_blank" rel="noopener noreferrer">ADR-085: Nscale NKS DRA</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/085-nscale-nks-dra-support.md" target="_blank" rel="noopener noreferrer">ADR-085: Nscale NKS DRA</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/087-mlnx-per-node-zero-opt-out.md" target="_blank" rel="noopener noreferrer">ADR-087: mlnxPerNode zero opt-out</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/087-mlnx-per-node-zero-opt-out.md" target="_blank" rel="noopener noreferrer">ADR-087: mlnxPerNode zero opt-out</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/088-oci-gb200-roce-and-rdma-device-access.md" target="_blank" rel="noopener noreferrer">ADR-088: OCI GB200 RoCE and rdmaDeviceAccess</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/088-oci-gb200-roce-and-rdma-device-access.md" target="_blank" rel="noopener noreferrer">ADR-088: OCI GB200 RoCE and rdmaDeviceAccess</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/089-unpinned-single-job-placement.md" target="_blank" rel="noopener noreferrer">ADR-089: Unpinned single-job placement</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/089-unpinned-single-job-placement.md" target="_blank" rel="noopener noreferrer">ADR-089: Unpinned single-job placement</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/090-component-result-sharding.md" target="_blank" rel="noopener noreferrer">ADR-090: per-component result rows and --results-bundle</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/090-component-result-sharding.md" target="_blank" rel="noopener noreferrer">ADR-090: per-component result rows and --results-bundle</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/091-compute-gemm-catalog-entry.md" target="_blank" rel="noopener noreferrer">ADR-091: compute/cutlass-gemm per-GPU GEMM burn-in</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/091-compute-gemm-catalog-entry.md" target="_blank" rel="noopener noreferrer">ADR-091: compute/cutlass-gemm per-GPU GEMM burn-in</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/093-mpi-worker-sshd-capability-and-session-probe.md" target="_blank" rel="noopener noreferrer">ADR-093: MPI worker sshd capability</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/093-mpi-worker-sshd-capability-and-session-probe.md" target="_blank" rel="noopener noreferrer">ADR-093: MPI worker sshd capability</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/094-hgx-b300-architecture-and-onprem-nic-override.md" target="_blank" rel="noopener noreferrer">ADR-094: HGX B300</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/094-hgx-b300-architecture-and-onprem-nic-override.md" target="_blank" rel="noopener noreferrer">ADR-094: HGX B300</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/092-per-namespace-controller-rbac.md" target="_blank" rel="noopener noreferrer">ADR-092: per-namespace controller write access</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/092-per-namespace-controller-rbac.md" target="_blank" rel="noopener noreferrer">ADR-092: per-namespace controller write access</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/096-mokka-local-environment-and-uat-runtime-lane.md" target="_blank" rel="noopener noreferrer">ADR-096: Mokka local environment and UAT runtime lane</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/096-mokka-local-environment-and-uat-runtime-lane.md" target="_blank" rel="noopener noreferrer">ADR-096: Mokka local environment and UAT runtime lane</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/097-certification-category-env.md" target="_blank" rel="noopener noreferrer">ADR-097: Certification category env</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/097-certification-category-env.md" target="_blank" rel="noopener noreferrer">ADR-097: Certification category env</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/098-setup-init-chart-values.md" target="_blank" rel="noopener noreferrer">ADR-098: setup init chart values</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/098-setup-init-chart-values.md" target="_blank" rel="noopener noreferrer">ADR-098: setup init chart values</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/099-failed-node-attribution-relay.md" target="_blank" rel="noopener noreferrer">ADR-099: failed-node attribution</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/099-failed-node-attribution-relay.md" target="_blank" rel="noopener noreferrer">ADR-099: failed-node attribution</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/100-catalog-env-fragment-ownership.md" target="_blank" rel="noopener noreferrer">ADR-100: NCCL fragment ownership</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/100-catalog-env-fragment-ownership.md" target="_blank" rel="noopener noreferrer">ADR-100: NCCL fragment ownership</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/101-akamai-rtxpro6000-tcp.md" target="_blank" rel="noopener noreferrer">ADR-101: Akamai RTX PRO 6000 over TCP</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/101-akamai-rtxpro6000-tcp.md" target="_blank" rel="noopener noreferrer">ADR-101: Akamai RTX PRO 6000 over TCP</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/102-scoped-pod-cache.md" target="_blank" rel="noopener noreferrer">ADR-102: controller caches only NVCRE pods</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/102-scoped-pod-cache.md" target="_blank" rel="noopener noreferrer">ADR-102: controller caches only NVCRE pods</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/103-oci-rdma-network-detection.md" target="_blank" rel="noopener noreferrer">ADR-103: detect the OCI RDMA NetworkAttachmentDefinition</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/103-oci-rdma-network-detection.md" target="_blank" rel="noopener noreferrer">ADR-103: detect the OCI RDMA NetworkAttachmentDefinition</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/104-network-attachments.md" target="_blank" rel="noopener noreferrer">ADR-104: networkAttachments for Multus rails</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/104-network-attachments.md" target="_blank" rel="noopener noreferrer">ADR-104: networkAttachments for Multus rails</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/105-kubernetes-floor-and-crd-cel-cost-budget.md" target="_blank" rel="noopener noreferrer">ADR-105: Kubernetes 1.29 floor and CRD CEL cost budget</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/105-kubernetes-floor-and-crd-cel-cost-budget.md" target="_blank" rel="noopener noreferrer">ADR-105: Kubernetes 1.29 floor and CRD CEL cost budget</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/107-crds-chart.md" target="_blank" rel="noopener noreferrer">ADR-107: cluster-readiness-engine-crds chart</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/107-crds-chart.md" target="_blank" rel="noopener noreferrer">ADR-107: cluster-readiness-engine-crds chart</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/108-junit-certification-reports.md" target="_blank" rel="noopener noreferrer">ADR-108: JUnit certification reports</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/108-junit-certification-reports.md" target="_blank" rel="noopener noreferrer">ADR-108: JUnit certification reports</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/109-aws-rtxpro6000-overlays.md" target="_blank" rel="noopener noreferrer">ADR-109: AWS RTX PRO 6000 over EFA</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/109-aws-rtxpro6000-overlays.md" target="_blank" rel="noopener noreferrer">ADR-109: AWS RTX PRO 6000 over EFA</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/110-fabric-selection.md" target="_blank" rel="noopener noreferrer">ADR-110: spec.fabric and AWS GB300 EFA</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/110-fabric-selection.md" target="_blank" rel="noopener noreferrer">ADR-110: spec.fabric and AWS GB300 EFA</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/designs/112-workloadrun-gpu-resource-name.md" target="_blank" rel="noopener noreferrer">ADR-112: WorkloadRun spec.gpuResourceName</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/designs/112-workloadrun-gpu-resource-name.md" target="_blank" rel="noopener noreferrer">ADR-112: WorkloadRun spec.gpuResourceName</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/operations/troubleshooting.md" target="_blank" rel="noopener noreferrer">Troubleshooting (InvalidResources, SecondaryNetworkDetectionFailed)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/operations/troubleshooting.md" target="_blank" rel="noopener noreferrer">Troubleshooting (Open MPI 5 launcher ranks, InvalidResources, SecondaryNetworkDetectionFailed)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/operations/faq.md" target="_blank" rel="noopener noreferrer">FAQ (air-gapped MPI / bounded sshd install)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/operations/faq.md" target="_blank" rel="noopener noreferrer">FAQ (air-gapped MPI / bounded sshd install)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/interpret-results.md" target="_blank" rel="noopener noreferrer">Interpret results (incl. failedNodeDetails, JUnit)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/interpret-results.md" target="_blank" rel="noopener noreferrer">Interpret results (incl. failedNodeDetails, JUnit)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/concepts/catalog.md" target="_blank" rel="noopener noreferrer">Catalog (nine categories, compute/cutlass-gemm, dcgmHost, InvalidResources)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/concepts/catalog.md" target="_blank" rel="noopener noreferrer">Catalog (nine categories, compute/cutlass-gemm, dcgmHost, InvalidResources)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/getting-started/install.md" target="_blank" rel="noopener noreferrer">Install (Kubernetes 1.29+, Helm 3.8, setup init, CRDs chart)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/getting-started/install.md" target="_blank" rel="noopener noreferrer">Install (Kubernetes 1.29+, Helm 3.8, setup init, CRDs chart)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/cli-reference/setup.md" target="_blank" rel="noopener noreferrer">nvcrectl setup (chart values, CRD ownership, one-minute Ready check)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/cli-reference/setup.md" target="_blank" rel="noopener noreferrer">nvcrectl setup (chart values, CRD ownership, one-minute Ready check)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/cli-reference/rbac.md" target="_blank" rel="noopener noreferrer">nvcrectl rbac print</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/cli-reference/rbac.md" target="_blank" rel="noopener noreferrer">nvcrectl rbac print</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/run-locally-without-gpus.md" target="_blank" rel="noopener noreferrer">Run NVCRE locally without GPUs (Mokka)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/run-locally-without-gpus.md" target="_blank" rel="noopener noreferrer">Run NVCRE locally without GPUs (Mokka)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/concepts/platform-detection.md" target="_blank" rel="noopener noreferrer">Platform detection (incl. Vera Rubin NVL72, fabric, nicResourceName on Azure/Forge/TogetherAI, OCI RDMA NAD, Akamai, AWS g7e, AWS B300 training, Nscale)</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/concepts/platform-detection.md" target="_blank" rel="noopener noreferrer">Platform detection (incl. Vera Rubin NVL72, fabric, nicResourceName on Azure/Forge/TogetherAI, OCI RDMA NAD, Akamai, AWS g7e, AWS B300 training, Nscale)</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/nccl-benchmarks.md" target="_blank" rel="noopener noreferrer">Run NCCL Benchmarks</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/nccl-benchmarks.md" target="_blank" rel="noopener noreferrer">Run NCCL Benchmarks</a>
           </li>
           <li>
-            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.16.0/docs/how-to-guides/workloadrun-nemotron5.md" target="_blank" rel="noopener noreferrer">Nemotron 5 WorkloadRun guide</a>
+            <a href="https://github.com/NVIDIA/cluster-readiness-engine/blob/v0.17.0/docs/how-to-guides/workloadrun-nemotron5.md" target="_blank" rel="noopener noreferrer">Nemotron 5 WorkloadRun guide</a>
           </li>
           <li>
             <a href="https://www.vcluster.com/blog/nvidia-cluster-readiness-engine-vcluster-private-nodes" target="_blank" rel="noopener noreferrer">Saiyam Pathak: NVCRE on vCluster Private Nodes</a>
