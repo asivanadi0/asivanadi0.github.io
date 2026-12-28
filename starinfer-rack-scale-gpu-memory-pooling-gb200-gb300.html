@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>StarInfer Pools GPU Memory Across Replicas on GB200 and GB300: 96-99% Prompt Hits on NarrativeQA, and Up to 6.5x Peak Throughput — Anpoo Sivanadi</title>
+  <meta name="description" content="A paper from UC Berkeley, UC Davis, Microsoft Research and ICSI, StarInfer: Pooling Memory at Rack Scale for Inference in Large Scale-Up Domains (arXiv 2612.35240, December 21, 2026), asks what an inference engine should do when several replicas of the same model share one NVLink domain." />
+  <link rel="canonical" href="https://asivanadi0.github.io/starinfer-rack-scale-gpu-memory-pooling-gb200-gb300.html" />
+  <meta name="theme-color" content="#f5f2eb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#151512" media="(prefers-color-scheme: dark)" />
+  <meta property="og:title" content="StarInfer Pools GPU Memory Across Replicas on GB200 and GB300: 96-99% Prompt Hits on NarrativeQA, and Up to 6.5x Peak Throughput — Anpoo Sivanadi" />
+  <meta property="og:description" content="A paper from UC Berkeley, UC Davis, Microsoft Research and ICSI, StarInfer: Pooling Memory at Rack Scale for Inference in Large Scale-Up Domains (arXiv 2612.35240, December 21, 2026), asks what an inference engine should do when several replicas of the same model share one NVLink domain." />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://asivanadi0.github.io/starinfer-rack-scale-gpu-memory-pooling-gb200-gb300.html" />
+  <meta property="article:published_time" content="2026-12-28T06:00:00-08:00" />
+  <meta property="article:author" content="Anpoo Sivanadi" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <a class="skip-link" href="#content">skip to content</a>
+
+  <header class="topbar">
+    <a class="wordmark" href="/" aria-label="Anpoo Sivanadi, home">anpoo.</a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/">home</a>
+      <a href="/#work">work</a>
+      <a href="/writing.html">writing</a>
+      <a href="/cv.html">cv</a>
+    </nav>
+  </header>
+
+  <main id="content">
+    <article class="article">
+      <header class="article-header">
+        <p class="kicker">Writing</p>
+        <h1>StarInfer Pools GPU Memory Across Replicas on GB200 and GB300: 96-99% Prompt Hits on NarrativeQA, and Up to 6.5x Peak Throughput</h1>
+        <p class="article-meta">
+          <time datetime="2026-12-28T06:00:00-08:00">28 December 2026</time>
+          · Anpoo Sivanadi
+        </p>
+      </header>
+
+      <div class="article-body prose">
+<p>A paper from UC Berkeley, UC Davis, Microsoft Research and ICSI, <a href="https://arxiv.org/abs/2612.35240" target="_blank" rel="noopener noreferrer">StarInfer: Pooling Memory at Rack Scale for Inference in Large Scale-Up Domains</a> (arXiv 2612.35240, December 21, 2026), asks what an inference engine should do when several replicas of the same model share one NVLink domain.</p>
+<p>The authors' starting point is a bandwidth and capacity gap. From H100 with RDMA to GB300 NVL72, cross-GPU bandwidth (from 8 to 72 GPUs) has increased by 17x, while compute and HBM capacity have increased by 2-3x. Kimi K3, a 2.8T-parameter model, can be served on 8 GB300 GPUs, and Baseten and CoreWeave report deployments where a single rack fits 9 Kimi K3 replicas. Each of those replicas keeps its own copy of the weights and its own KV cache, and evicts based only on its own memory pressure. The cost of a miss is large: for a 128K-token prefix of Kimi K3 on one GB300 tray, recomputation takes 10 s, while copying the state takes 3.5 ms from another GPU and 17.7 ms from host memory. Even with NVLink-C2C, host-GPU bandwidth on GB200/GB300 is 3.4x lower than GPU-GPU bandwidth.</p>
+<h2>1. Where the duplication comes from, and why peer fetches interfere</h2>
+<p>With vLLM's default load balancing and a 16 GB/GPU cache, two Kimi K3 TP8/EP8 replicas in GB200 NVL16 held copies of 51-88% of distinct retained KV tokens on both replicas, while peers held 6-42% of the prompt tokens that a replica missed and recomputed. Session- and prefix-aware routers reduce that duplication, but they can send requests to a replica that already has a queue.</p>
+<p>Moving state between replicas is cheap in isolation but not free when it collides with serving:</p>
+<ul>
+<li><strong>Incoming KV can slow decode.</strong> In vLLM serving Qwen3-30B on three replicas, incoming KV transfers cut decode throughput by up to 59%, partly because small KV blocks become many small copies submitted from the thread that launches the decoder's kernels.</li>
+<li><strong>Copy engines serialize.</strong> A copy engine serializes transfers and a running copy cannot be preempted. With four 12 GB background transfers per burst, foreground latency rose from 1.03 to 25.04 ms (24x) when the decoder pulled all transfers. When copies overlapped instead, transfer latency still rose by 30-45%.</li>
+<li><strong>SM-based copies compete with compute.</strong> On a B300 node, TMA needed 32 CTAs (or SMs) to approach copy-engine bandwidth and slowed concurrent all-reduce by up to 1.5x.</li>
+</ul>
+<h2>2. Three designs: cross-replica fetching, deadline-aware chunking, asymmetric weights</h2>
+<p><strong>Distributed reuse boundaries and replica-aware eviction.</strong> StarInfer defines a distributed reuse boundary as a token position at which the replicas together retain every state needed to resume a matching request. For hybrid-attention models this matters: Kimi needs MLA KV and KDA checkpoints at the resume position, and those can sit on different replicas. In the paper's example, neither replica alone can reuse 3k tokens, but together they can, and the boundary shifts from 4k to 3k instead of to 2k. When a replica needs memory, it scores candidate eviction sets by frequency-weighted extra prefill time divided by GPU bytes freed locally, first deleting copies that keep every boundary, such as state duplicated on another replica.</p>
+<p><strong>Distributed reference counting.</strong> The destination replica asks the source to pin states while it reserves space for the fetch, and either replica can revoke a stalled fetch. With an artificially paused fetch, local admission waited 552 ms at the source and 653 ms at the destination; revocation released both holds after a 10 ms memory-pressure period, cutting those waits to 27 and 26 ms.</p>
+<p><strong>Deadline-aware chunking.</strong> Transfers are scheduled by when they can start and when their data is needed, and low-priority transfers are split so urgent ones can slip between chunks. In one example, a 4.3 GB per-layer weight copy made a KV transfer wait 8.34 ms; chunked, the KV waited 0.65 ms, of which 0.57 ms was CPU time issuing the copy. An unchunked layer copy stretched an overlapping all-reduce to 323 us; chunked, the all-reduce took 139 us.</p>
+<p><strong>Asymmetric weights.</strong> Decode replicas keep all weights, while prefill replicas keep a subset and fetch missing layers from peers, overlapping each fetch with computation on earlier layers. Short uncached tails cannot hide those fetches, so the router sends tails under a token threshold to a full-weight replica.</p>
+<h2>3. What the GB200 and GB300 runs show</h2>
+<p>The macrobenchmark uses 16 GB200 (NVL16) and 24 GB300 (NVL72) GPUs, with DeepSeek-V3.2 and GLM-5.3 in 3P1D on GB200 and Qwen3.8-2.4T-A95B and Kimi K3 in 2P1D on GB300. Baselines are vLLM 0.32.0 with host offloading, LMCache or Mooncake, and SGLang 0.5.23 HiCache with Strata. Every system, including StarInfer, gets 125 GB of host memory per prefill GPU.</p>
+<ul>
+<li><strong>Hit ratio under memory pressure.</strong> On NarrativeQA, StarInfer keeps a 96-99% prompt hit ratio on all four models, versus 35-71% for SGLang and 27-54% for vLLM with host offloading.</li>
+<li><strong>Peak throughput.</strong> On GB200, StarInfer reaches 5.5-6.5x the best baseline's peak throughput on NarrativeQA (DeepSeek-V3.2, GLM-5.3) and 3.5x on SWE-bench Pro (GLM-5.3). On GB300, it reaches about 2.5x on NarrativeQA (Qwen3.8).</li>
+<li><strong>Mild pressure changes where hits are served.</strong> On the Mooncake trace and Claude Code traces, every system reaches a similar hit ratio (82-90% on DeepSeek-V3.2 and GLM-5.3 for StarInfer and vLLM with Mooncake). StarInfer serves 40-72% of prompt tokens from its own or a peer's GPU memory, while each baseline serves at most 36% from its own GPU memory. On DeepSeek-V3.2 this lets StarInfer sustain about 1.7x the throughput of vLLM with Mooncake on the Mooncake trace.</li>
+<li><strong>Host memory size.</strong> On GLM-5.3, StarInfer reaches its peak goodput on the Claude Code traces with 8-16 GB of host memory, while SGLang needs about 96 GB to match it, and vLLM with Mooncake keeps its goodput only down to 64 GB.</li>
+<li><strong>Chunking.</strong> On NarrativeQA, p99 all-reduce time falls from 0.21-1.13 ms to 0.14-0.30 ms, and mean TTFT drops by 11-33% before the knee. On Claude Code, where prefill compute dominates, TTFT improves by 3-4%. Fixed 256 MiB chunks without deadlines leave p99 all-reduce time 2.3-4.1x higher.</li>
+<li><strong>Ablations (2P1D, GB200, DeepSeek-V3.2).</strong> Cross-replica weight fetching raises the hit ratio from 43% to 61%. Replacing replica-aware eviction with local LRU doubles TTFT at 1 req/s. Without cross-replica fetching, the hit ratio halves (61% to 31-35%) and TTFT at 1 req/s is 6x StarInfer's.</li>
+<li><strong>Tail routing.</strong> On L-Eval, mean TTFT at 24 req/s is 0.24 s with a 64-token threshold, against 13 s when every request passes through a prefill replica. TPOT rises from 9.6 ms to 12.1 ms at 64 tokens and to 15.2 ms at 256 tokens.</li>
+<li><strong>Scaling prefill replicas.</strong> With one, two and three prefill replicas on L-Eval, StarInfer's sustainable rate grows to 13, 36, 48 req/s, while vLLM sustains 8, 16 and 18 req/s.</li>
+</ul>
+<h2>Caveats</h2>
+<ul>
+<li><strong>Code not released.</strong> The paper says the authors will open-source StarInfer upon acceptance, so the results cannot be reproduced from a public repository today.</li>
+<li><strong>From-scratch engine.</strong> StarInfer is built from scratch in 69.9k lines of C++20/CUDA and 4.2k lines of Python, not as a patch on vLLM or SGLang. With memory pooling turned off and no host memory, its TTFT and peak throughput lie between vLLM and SGLang, so the authors attribute the gains to pooling rather than a faster base engine, but the comparison still crosses engine implementations.</li>
+<li><strong>MNNVL.</strong> Due to testbed constraints, prefill-to-decode KV transfers cross trays over multi-node NVLink (MNNVL), for the baselines as well. The GB200 results come from an NVL16 domain, and the GB300 macrobenchmark uses 24 GPUs of an NVL72 rack.</li>
+<li><strong>Regime dependence.</strong> When the working set fits in GPU memory, StarInfer is comparable to the baselines and offers little additional gain. Tail routing buys TTFT at the cost of decode latency.</li>
+</ul>
+<h2>My take</h2>
+<p>If you run several replicas of a long-context or agentic model inside one NVLink domain, the first thing I would measure is how much of your retained KV is duplicated across replicas and how much of each replica's misses a peer already holds. Those two numbers bound what pooling can recover. The second is whether your working set actually exceeds each replica's GPU plus host memory, because that is where the paper's large gains appear. Until the code is released, I would treat the 5.5-6.5x figures as a design signal for rack-scale cache placement, not as a drop-in upgrade path for vLLM or SGLang.</p>
+<h2>Sources</h2>
+<ul>
+<li><a href="https://arxiv.org/abs/2612.35240" target="_blank" rel="noopener noreferrer">arXiv:2612.35240 abstract: StarInfer: Pooling Memory at Rack Scale for Inference in Large Scale-Up Domains</a></li>
+<li><a href="https://arxiv.org/pdf/2612.35240" target="_blank" rel="noopener noreferrer">arXiv:2612.35240 PDF (UC Berkeley, UC Davis, Microsoft Research, ICSI; December 21, 2026)</a></li>
+</ul>
+        <p><em>Anpoo Sivanadi, Staff Software Engineer</em></p>
+      </div>
+    </article>
+  </main>
+
+  <footer class="footer">
+    <p>© <span id="year"></span> Anpoo Sivanadi</p>
+    <p>Personal views only · updated October 2026</p>
+  </footer>
+
+  <script>
+    document.getElementById("year").textContent = new Date().getFullYear();
+  </script>
+</body>
+</html>
